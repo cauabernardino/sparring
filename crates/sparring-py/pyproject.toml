@@ -40,3 +40,9 @@ cache-keys = [
 [build-system]
 requires = ["maturin>=1.9.4,<2.0"]
 build-backend = "maturin"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ty>=1.4.0",
+]
