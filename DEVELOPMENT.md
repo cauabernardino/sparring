@@ -9,7 +9,7 @@ Everything runs from the repository root unless a step says otherwise.
 | Rust (via rustup) | stable, 1.85 or newer | the workspace crates |
 | [uv](https://docs.astral.sh/uv/) | recent | the Python package: builds it with maturin, runs pytest and ty |
 | make | any | the shortcuts below |
-| Python 3 | 3.10 or newer | the example clients (uv fetches its own Python for the package) |
+| Python 3 | 3.12 or newer | the example clients (uv fetches its own Python for the package) |
 
 ## Layout
 
@@ -38,7 +38,7 @@ make help       # every target
 | `make release` | Optimised CLI at `target/release/sparring` |
 | `make test` | Rust tests |
 | `make fmt` / `make lint` | Format Rust code / rustfmt check + clippy with warnings as errors |
-| `make py` | Build the Python extension and run its tests (`PYTHON=3.10` to pick a version) |
+| `make py` | Build the Python extension and run its tests (e.g. `PYTHON=3.15`) |
 | `make py-types` | Type-check the Python package with ty |
 | `make wheel` | Python sdist + wheel into `target/wheels` |
 | `make package` | Dry-run crates.io packaging of the published crates |
@@ -109,7 +109,7 @@ Tests and types:
 ```bash
 uv run pytest -q tests        # sync, async, failures, Ctrl-C, cancellation
 uv run ty check               # type-checking (the `_core.pyi` stub must match the binding)
-make py PYTHON=3.10           # from the repo root: the suite on the oldest supported Python
+make py PYTHON=3.15           # from the repo root: the suite on another Python (3.12–3.15 supported)
 ```
 
 ## Writing tests
@@ -131,7 +131,8 @@ The rules in [`CLAUDE.md`](CLAUDE.md) apply to everyone. In short:
 
 ## Workflow
 
-- `main` is protected: every change goes through a pull request, and `check (ubuntu-latest)` must pass. The macOS and Python 3.10 jobs run too but don't block.
+- `main` is protected: every change goes through a pull request, and `check (ubuntu-latest)` must pass. The macOS job and the Python 3.12 / 3.15 jobs run too but don't block.
 - Commits: a meaningful title and a short explanatory body.
+- Python: 3.12 is the oldest supported version (one abi3 wheel per platform covers 3.12 and newer); CI also tests 3.15, the newest. `requires-python` has no upper cap, on purpose: caps break installs and resolvers on new Pythons.
 - Versions: `0.0.x` is the alpha (raw bytes only); `0.1.0` ships with FIX support. All crates and the Python package share the workspace version in `Cargo.toml`.
 - Releases (crates.io + PyPI wheels) aren't automated yet.

@@ -37,8 +37,13 @@ jobs:
       - name: Lint, test, build and import the Python package
         run: make check
 
-  python-oldest:
-    name: python (3.10, oldest supported)
+  python:
+    name: python (${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest and newest supported versions.
+        python: ["3.12", "3.15"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -49,5 +54,5 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2, no floating major tag
 
-      - name: Build and test the Python package on Python 3.10
-        run: make py PYTHON=3.10
+      - name: Build and test the Python package
+        run: make py PYTHON=${{ matrix.python }}
