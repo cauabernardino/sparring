@@ -1,0 +1,373 @@
+//! Plays a scenario's actions on one connection.
+
+use std::{
+    io::{self, Read},
+    sync::Arc,
+    time::Duration,
+};
+
+use bytes::{Buf, BytesMut};
+use socket2::SockRef;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{self, Instant},
+};
+use tracing::{debug, info, trace};
+
+use crate::{
+    bytes_fmt::{first_difference, hex, mismatch},
+    duration::format_duration,
+    report::{
+        ActionKind, ActionResult, ConnectionResult, Detail, DetailKind, RunOutcome, Status, Warning,
+    },
+    run::RunEnd,
+    scenario::{Action, Scenario},
+};
+
+/// Most leftover bytes read when checking for data nothing expected.
+const LEFTOVER_LIMIT: usize = 64 * 1024;
+
+struct Outcome {
+    status: Status,
+    detail: Option<Detail>,
+}
+
+impl Outcome {
+    fn passed() -> Outcome {
+        Outcome {
+            status: Status::Passed,
+            detail: None,
+        }
+    }
+
+    fn with(status: Status, kind: DetailKind, text: impl Into<String>) -> Outcome {
+        Outcome {
+            status,
+            detail: Some(Detail {
+                kind,
+                text: text.into(),
+            }),
+        }
+    }
+}
+
+/// Runs every action in order, stopping at the first failure or when the run
+/// ends, then closes the connection unless the client already did.
+pub(crate) async fn play(
+    scenario: Arc<Scenario>,
+    label: String,
+    number: usize,
+    stream: TcpStream,
+    run_started: Instant,
+    end: RunEnd,
+) -> ConnectionResult {
+    let peer = stream.peer_addr().ok();
+    let mut connection = Connection {
+        stream,
+        buffer: BytesMut::with_capacity(8 * 1024),
+    };
+    let mut results = Vec::with_capacity(scenario.actions.len());
+    let mut skip_reason = None;
+    let mut client_closed = false;
+
+    let mut actions = scenario.actions.iter().enumerate();
+    for (index, action) in actions.by_ref() {
+        let started = Instant::now();
+        let outcome = tokio::select! {
+            biased;
+            outcome = end.wait() => interrupted(outcome, action),
+            outcome = connection.perform(action) => outcome,
+        };
+        debug!("{label}: {action} {}", outcome.status.as_str());
+        results.push(result(
+            index,
+            action,
+            &outcome,
+            started - run_started,
+            started.elapsed(),
+        ));
+
+        if outcome.status != Status::Passed {
+            skip_reason = Some(match outcome.detail {
+                Some(Detail {
+                    kind: kind @ (DetailKind::RunTimeout | DetailKind::RunStopped),
+                    ..
+                }) => {
+                    let text = if kind == DetailKind::RunTimeout {
+                        "run timed out"
+                    } else {
+                        "run stopped"
+                    };
+                    Detail {
+                        kind,
+                        text: text.to_owned(),
+                    }
+                }
+                _ => Detail {
+                    kind: DetailKind::PreviousFailure,
+                    text: "skipped after an earlier failure".to_owned(),
+                },
+            });
+            break;
+        }
+        client_closed = matches!(action, Action::ExpectClose { .. });
+    }
+
+    if let Some(reason) = &skip_reason {
+        for (index, action) in actions {
+            let outcome = Outcome {
+                status: Status::Skipped,
+                detail: Some(reason.clone()),
+            };
+            results.push(result(
+                index,
+                action,
+                &outcome,
+                run_started.elapsed(),
+                Duration::ZERO,
+            ));
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if skip_reason.is_none() && !client_closed {
+        if let Some(warning) = connection.leftover(&label) {
+            warnings.push(warning);
+        }
+    }
+    if !client_closed {
+        connection.close().await;
+    }
+    info!("{label} ended");
+
+    ConnectionResult {
+        number,
+        peer,
+        actions: results,
+        warnings,
+    }
+}
+
+fn interrupted(outcome: RunOutcome, action: &Action) -> Outcome {
+    match outcome {
+        RunOutcome::TimedOut => Outcome::with(
+            Status::Failed,
+            DetailKind::RunTimeout,
+            format!("run timed out during {action}"),
+        ),
+        RunOutcome::Stopped | RunOutcome::Finished => {
+            Outcome::with(Status::Skipped, DetailKind::RunStopped, "run stopped")
+        }
+    }
+}
+
+fn result(
+    index: usize,
+    action: &Action,
+    outcome: &Outcome,
+    started: Duration,
+    duration: Duration,
+) -> ActionResult {
+    let (kind, message) = match action {
+        Action::Send(message) => (ActionKind::Send, Some(message.name.clone())),
+        Action::Recv { message, .. } => (ActionKind::Recv, Some(message.name.clone())),
+        Action::Pause(_) => (ActionKind::Pause, None),
+        Action::Close => (ActionKind::Close, None),
+        Action::ExpectClose { .. } => (ActionKind::ExpectClose, None),
+    };
+    ActionResult {
+        index: index + 1,
+        kind,
+        message,
+        status: outcome.status,
+        started,
+        duration,
+        detail: outcome.detail.clone(),
+    }
+}
+
+struct Connection {
+    stream: TcpStream,
+    /// Bytes received and not yet consumed by an action.
+    buffer: BytesMut,
+}
+
+impl Connection {
+    async fn perform(&mut self, action: &Action) -> Outcome {
+        match action {
+            Action::Send(message) => self.send(&message.bytes).await,
+            Action::Recv { message, timeout } => self.recv(&message.bytes, *timeout).await,
+            Action::Pause(duration) => {
+                time::sleep(*duration).await;
+                Outcome::passed()
+            }
+            // Closing happens once the actions are over, after the leftover check.
+            Action::Close => Outcome::passed(),
+            Action::ExpectClose { timeout } => self.expect_close(*timeout).await,
+        }
+    }
+
+    async fn send(&mut self, bytes: &[u8]) -> Outcome {
+        trace!("send {}", hex(bytes));
+        let written = async {
+            self.stream.write_all(bytes).await?;
+            self.stream.flush().await
+        };
+        match written.await {
+            Ok(()) => Outcome::passed(),
+            Err(err) => Outcome::with(Status::Error, DetailKind::Io, err.to_string()),
+        }
+    }
+
+    async fn recv(&mut self, expected: &[u8], timeout: Duration) -> Outcome {
+        match time::timeout(timeout, self.read_expected(expected)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Outcome::with(
+                Status::Failed,
+                DetailKind::Timeout,
+                format!(
+                    "no complete message within {}{}",
+                    format_duration(timeout),
+                    self.received_so_far()
+                ),
+            ),
+        }
+    }
+
+    /// Reads until the buffer holds `expected`, failing as soon as the bytes
+    /// received so far diverge from it.
+    async fn read_expected(&mut self, expected: &[u8]) -> Outcome {
+        loop {
+            if let Some(at) = first_difference(expected, &self.buffer) {
+                return Outcome::with(
+                    Status::Failed,
+                    DetailKind::Mismatch,
+                    format!(
+                        "mismatch at byte {at} of {}\n{}",
+                        expected.len(),
+                        mismatch(expected, &self.buffer, at)
+                    ),
+                );
+            }
+            if self.buffer.len() >= expected.len() {
+                trace!("recv {}", hex(expected));
+                self.buffer.advance(expected.len());
+                return Outcome::passed();
+            }
+
+            match self.stream.read_buf(&mut self.buffer).await {
+                Ok(0) => {
+                    return Outcome::with(
+                        Status::Failed,
+                        DetailKind::Closed,
+                        format!("client closed the connection{}", self.received_so_far()),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) if is_reset(&err) => {
+                    return Outcome::with(
+                        Status::Failed,
+                        DetailKind::Closed,
+                        format!("client reset the connection{}", self.received_so_far()),
+                    );
+                }
+                Err(err) => return Outcome::with(Status::Error, DetailKind::Io, err.to_string()),
+            }
+        }
+    }
+
+    async fn expect_close(&mut self, timeout: Duration) -> Outcome {
+        if self.buffer.is_empty() {
+            match time::timeout(timeout, self.stream.read_buf(&mut self.buffer)).await {
+                Ok(Ok(0)) => return Outcome::passed(),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) if is_reset(&err) => {
+                    return Outcome::with(
+                        Status::Passed,
+                        DetailKind::Note,
+                        "client reset the connection instead of closing it normally",
+                    );
+                }
+                Ok(Err(err)) => {
+                    return Outcome::with(Status::Error, DetailKind::Io, err.to_string());
+                }
+                Err(_) => {
+                    return Outcome::with(
+                        Status::Failed,
+                        DetailKind::Timeout,
+                        format!(
+                            "client did not close the connection within {}",
+                            format_duration(timeout)
+                        ),
+                    );
+                }
+            }
+        }
+        Outcome::with(
+            Status::Failed,
+            DetailKind::UnexpectedData,
+            format!(
+                "expected the client to close, but it sent {} bytes\n  received: {}",
+                self.buffer.len(),
+                hex(&self.buffer)
+            ),
+        )
+    }
+
+    /// Bytes the client sent that no action consumed, counting only what has
+    /// arrived already: nothing waits for more.
+    fn leftover(&mut self, label: &str) -> Option<Warning> {
+        self.read_available();
+        (!self.buffer.is_empty()).then(|| {
+            Warning::with_detail(
+                format!(
+                    "{label}: unexpected data after last action: {} bytes",
+                    self.buffer.len()
+                ),
+                format!("  received: {}", hex(&self.buffer)),
+            )
+        })
+    }
+
+    /// Reads whatever the kernel already holds, without waiting. Goes to the
+    /// socket directly: tokio's `try_read` answers from cached readiness and can
+    /// report "nothing yet" for bytes that have in fact arrived.
+    fn read_available(&mut self) {
+        let socket = SockRef::from(&self.stream);
+        let mut chunk = [0u8; 4096];
+        while self.buffer.len() < LEFTOVER_LIMIT {
+            match (&*socket).read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+            }
+        }
+    }
+
+    /// Discards unread data first, so the client sees a normal close rather
+    /// than a reset, then shuts down the write side.
+    async fn close(&mut self) {
+        self.read_available();
+        self.buffer.clear();
+        let _ = self.stream.shutdown().await;
+    }
+
+    fn received_so_far(&self) -> String {
+        if self.buffer.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n  received so far ({} bytes): {}",
+                self.buffer.len(),
+                hex(&self.buffer)
+            )
+        }
+    }
+}
+
+fn is_reset(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+    )
+}
