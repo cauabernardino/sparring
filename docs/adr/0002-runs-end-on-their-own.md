@@ -1,0 +1,3 @@
+# Runs end on their own; no Shutdown action
+
+A run ends once every scenario has finished (each expected connection played all its actions or failed), when the run's timeout expires, or when the embedder or a signal stops it. mocktide instead had a `Shutdown` action that any connection could reach to stop the whole server, and without one it ran until a signal. That gave no reliable "done" moment for tests that embed sparring, and let one connection cut others short. The `Shutdown` action is removed. A long-running mode that keeps answering predefined messages may come later as a separate mode, not as a scenario action.
