@@ -70,10 +70,7 @@ Vocabulary is in [`GLOSSARY.md`](GLOSSARY.md), design decisions in [`docs/adr/`]
 
 ## Development
 
-```bash
-make check     # fmt, clippy, Rust tests, Python build + tests
-make help      # every target
-```
+See [`DEVELOPMENT.md`](DEVELOPMENT.md): prerequisites, running the CLI and the Python package locally, tests and the workflow.
 
 ## License
 
