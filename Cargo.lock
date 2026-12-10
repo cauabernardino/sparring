@@ -104,18 +104,18 @@ dependencies = [
 
 [[package]]
 name = "sparring"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "sparring-core",
 ]
 
 [[package]]
 name = "sparring-core"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "sparring-py"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "pyo3",
  "sparring-core",
