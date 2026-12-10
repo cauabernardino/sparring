@@ -1,0 +1,13 @@
+[package]
+name = "sparring-core"
+description = "Engine behind sparring: scripted protocol sessions to test network clients against."
+readme = "README.md"
+categories = ["development-tools::testing", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+
+[dependencies]

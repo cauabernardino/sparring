@@ -1,0 +1,14 @@
+[package]
+name = "sparring"
+description = "A sparring partner for network clients: script a protocol session in YAML and test your client against it in CI."
+readme = "../../README.md"
+categories = ["development-tools::testing", "command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+
+[dependencies]
+sparring-core.workspace = true

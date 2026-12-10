@@ -1,0 +1,19 @@
+# Plans, specs and scratch notes: kept local, never committed
+/local/
+
+# Rust
+/target/
+
+# Python
+__pycache__/
+*.py[oc]
+*.so
+*.pyd
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+/crates/sparring-py/dist/
+/crates/sparring-py/build/
+/crates/sparring-py/wheels/
