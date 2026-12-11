@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
+maintainers = [{ name = "Cauã Bernardino" }]
 keywords = ["mock", "testing", "protocol", "fix", "sbe"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
