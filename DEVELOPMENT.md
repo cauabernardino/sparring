@@ -135,4 +135,35 @@ The rules in [`CLAUDE.md`](CLAUDE.md) apply to everyone. In short:
 - Commits: a meaningful title and a short explanatory body.
 - Python: 3.12 is the oldest supported version (one abi3 wheel per platform covers 3.12 and newer); CI also tests 3.15, the newest. `requires-python` has no upper cap, on purpose: caps break installs and resolvers on new Pythons.
 - Versions: `0.0.x` is the alpha (raw bytes only); `0.1.0` ships with FIX support. All crates and the Python package share the workspace version in `Cargo.toml`.
-- Releases (crates.io + PyPI wheels) aren't automated yet.
+- Releases: see below.
+
+## Releasing
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes every package at that version:
+
+1. checks the tag matches the workspace version in `Cargo.toml`;
+2. builds abi3 wheels (Linux and macOS, x86_64 and aarch64) and the sdist;
+3. once every build has passed, uploads them to PyPI and publishes `sparring-core`, then `sparring`, to crates.io. Versions already on either registry are skipped, so a failed run can be re-run;
+4. creates the GitHub release with generated notes.
+
+Both registries use trusted publishing (OIDC): there are no tokens in the repository's secrets. Linux wheels are manylinux only, so Alpine (musl) users build from the sdist, which needs Rust.
+
+### One-time setup, before the first release
+
+Do these in order; pushing a tag before step 4 fails the crates.io job.
+
+1. **GitHub environments**: create `pypi` and `crates-io` (Settings → Environments). In each, limit deployments to "Selected branches and tags" with the tag pattern `v*`, and add yourself as a required reviewer if you want to approve each release.
+2. **PyPI**: add a pending trusted publisher for the project `sparring`: owner `cauabernardino`, repository `sparring`, workflow `release.yml`, environment `pypi`. A pending publisher doesn't reserve the name; the first upload does.
+3. **crates.io**: trusted publishing can only be set up for a crate that exists, so publish the first version by hand, from the release commit: `cargo login`, then `cargo publish -p sparring-core && cargo publish -p sparring`.
+4. **crates.io**: on each crate's settings page, add the trusted publisher: repository `cauabernardino/sparring`, workflow `release.yml`, environment `crates-io`.
+
+Then tag as below; the workflow skips the crates already published by hand.
+
+### Cutting a release
+
+```bash
+# bump `version` in [workspace.package] and the sparring-core entry in [workspace.dependencies]
+make check && make package
+git commit -am "Release vX.Y.Z"            # through a pull request, like any change
+git tag vX.Y.Z && git push origin vX.Y.Z   # on main, once merged
+```
