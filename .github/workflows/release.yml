@@ -1,0 +1,156 @@
+name: Release
+
+# Pushing a tag `vX.Y.Z` releases every package at that version: the crates
+# `sparring-core` and `sparring` to crates.io, the Python package `sparring` to
+# PyPI, and a GitHub release. They share the workspace version while sparring
+# is 0.x (DEVELOPMENT.md, "Releasing").
+#
+# Actions that run with an OIDC token (id-token: write) are pinned by SHA:
+# whoever controls their ref could publish as us.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: tag matches the workspace version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compare the tag with Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "sparring-core") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version"
+            exit 1
+          fi
+
+  wheels:
+    name: wheel (${{ matrix.os }}, ${{ matrix.target }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64 }
+          - { os: macos-latest, target: x86_64 }
+          - { os: macos-latest, target: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: crates/sparring-py
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --out dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: crates/sparring-py/dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: crates/sparring-py
+          command: sdist
+          args: --out dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: crates/sparring-py/dist/*.tar.gz
+          if-no-files-found: error
+
+  # Both publish jobs wait for every build, so a failed build publishes nothing.
+  pypi:
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/sparring/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
+  crates:
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/sparring
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      # In dependency order. A version already on crates.io is skipped: a crate's
+      # first version has to be published by hand, since trusted publishing can
+      # only be set up for a crate that exists.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          for crate in sparring-core sparring; do
+            # Sparse index: one JSON line per published version; 404 for a new crate.
+            published=$(curl -sf "https://index.crates.io/sp/ar/$crate" || true)
+            if grep -qF "\"vers\":\"${VERSION#v}\"" <<< "$published"; then
+              echo "$crate ${VERSION#v} is already on crates.io, skipping"
+            else
+              cargo publish --locked -p "$crate"
+            fi
+          done
+
+  github:
+    name: GitHub release
+    needs: [pypi, crates]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes

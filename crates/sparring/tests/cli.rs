@@ -1,6 +1,6 @@
 //! The `sparring` binary end to end: exit codes, printed addresses, JUnit file.
 
-// Tests may unwrap: a panic is the failure report (see CLAUDE.md).
+// Tests may unwrap: a panic is the failure report (see AGENTS.md).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{

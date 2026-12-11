@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/cauabernardino/sparring"
+authors = ["Cauã Bernardino"]
 keywords = ["mock", "testing", "protocol", "fix", "sbe"]
 
 [workspace.dependencies]
@@ -15,7 +16,7 @@ sparring-core = { path = "crates/sparring-core", version = "0.0.1" }
 tokio = "1.54"
 tracing = "0.1.44"
 
-# Non-test code handles every value instead of panicking on it (see CLAUDE.md).
+# Non-test code handles every value instead of panicking on it (see AGENTS.md).
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
