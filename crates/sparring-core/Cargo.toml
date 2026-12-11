@@ -10,4 +10,17 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+bytes = "1.12"
+saphyr = "0.4.1"
+socket2 = "0.6"
+thiserror = "2.0"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = "0.7.20"
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }

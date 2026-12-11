@@ -1,0 +1,21 @@
+# Several identical clients, each playing the whole conversation on its own
+# connection. Run more than three clients to see unexpected connections fail.
+#   sparring run examples/multi.yaml --port multi=6020
+#   python3 examples/client_multi.py                  # 3 clients, all pass
+#   python3 examples/client_multi.py -n 4 --wrong 2   # client 2 sends a bad PING, client 4 is extra
+protocol: raw
+connections: 3
+
+messages:
+  hello: "HELLO\n"
+  welcome: "WELCOME\n"
+  ping: "PING\n"
+  pong: "PONG\n"
+  bye: "BYE\n"
+
+actions:
+  - recv: hello
+  - send: welcome
+  - recv: ping
+  - send: pong
+  - recv: bye
