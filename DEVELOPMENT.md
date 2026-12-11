@@ -21,7 +21,7 @@ crates/
 examples/            scenarios with matching Python clients
 docs/adr/            architecture decisions
 GLOSSARY.md          the words used in code, scenarios and reports
-CLAUDE.md            coding rules
+AGENTS.md            coding rules (CLAUDE.md points here)
 local/               personal plans and specs; gitignored, never committed
 ```
 
@@ -122,7 +122,7 @@ make py PYTHON=3.15           # from the repo root: the suite on another Python 
 
 ## Coding rules
 
-The rules in [`CLAUDE.md`](CLAUDE.md) apply to everyone. In short:
+The rules in [`AGENTS.md`](AGENTS.md) apply to everyone. In short:
 
 - **Rust**: no `unwrap()` / `expect()` outside tests (clippy denies them), `thiserror` for library errors.
 - **Python**: fully typed, passing `ty check`; the binding stays thin, the API lives in Python.

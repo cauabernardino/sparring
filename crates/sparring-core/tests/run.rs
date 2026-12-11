@@ -1,6 +1,6 @@
 //! Run behaviour, rule by rule (local/specs/run-behaviour.md), against real TCP clients.
 
-// Tests may unwrap: a panic is the failure report (see CLAUDE.md).
+// Tests may unwrap: a panic is the failure report (see AGENTS.md).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{net::SocketAddr, time::Duration};
