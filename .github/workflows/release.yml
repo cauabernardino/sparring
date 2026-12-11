@@ -104,6 +104,9 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
+          # TODO: turn back on after 0.0.1. Sigstore's transparency log kept
+          # answering 500 to signature writes, failing every publish attempt.
+          attestations: false
 
   crates:
     needs: [wheels, sdist]
