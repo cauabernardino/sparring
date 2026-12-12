@@ -1,0 +1,32 @@
+# A FIX 4.4 order entry: logon, one order acknowledged, logout.
+# sparring stamps headers, counts sequence numbers and answers Logon and Logout.
+#   sparring run examples/fix44_new_order.yaml --port fix44_new_order=6020
+#   python3 examples/client_fix44.py
+protocol: fix44
+
+messages:
+  ack:
+    ExecutionReport:
+      OrderID: "EX-1"
+      ExecID: "EX-1-1"
+      ExecType: New
+      OrdStatus: New
+      ClOrdID: "{{order.ClOrdID}}"     # values copied from the captured order
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      LeavesQty: "{{order.OrderQty}}"
+      CumQty: 0
+      AvgPx: 0
+
+actions:
+  - recv: { Logon: { HeartBtInt: 30 } }
+  - recv:
+      NewOrderSingle:
+        ClOrdID: { regex: "^ORD-\\d+$" }
+        Side: { one_of: [Buy, Sell] }
+        OrderQty: 100
+        Account: { present }
+    as: order
+  - send: ack
+  - recv: Logout
+  - expect_close

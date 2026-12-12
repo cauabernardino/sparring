@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -14,7 +15,7 @@ use std::{
 };
 
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     task::{JoinError, JoinHandle, JoinSet},
     time::{self, Instant},
 };
@@ -182,46 +183,20 @@ impl RunBuilder {
         if self.timeout.is_zero() {
             return Err(StartError::ZeroTimeout);
         }
-        if self.scenarios.is_empty() {
-            return Err(StartError::NoScenarios);
-        }
-        let mut names = Vec::with_capacity(self.scenarios.len());
-        let mut seen = HashSet::new();
-        for (scenario, _) in &self.scenarios {
-            let name = scenario.name().ok_or(StartError::MissingName)?;
-            if !is_identifier(name) {
-                return Err(StartError::InvalidName(name.to_owned()));
-            }
-            if !seen.insert(name) {
-                return Err(StartError::DuplicateName(name.to_owned()));
-            }
-            names.push(name.to_owned());
-        }
+        let names = self.scenario_names()?;
 
         // Binding stops at the first failure; listeners bound so far are
         // released when `bound` is dropped.
         let mut bound = Vec::with_capacity(self.scenarios.len());
         for ((scenario, port), name) in self.scenarios.into_iter().zip(names) {
-            let addr = SocketAddr::new(self.host, port.unwrap_or(0));
-            let listener = TcpListener::bind(addr)
-                .await
-                .map_err(|source| StartError::Bind {
-                    scenario: name.clone(),
-                    addr,
-                    source,
-                })?;
-            let addr = listener.local_addr().map_err(|source| StartError::Bind {
-                scenario: name.clone(),
-                addr,
-                source,
-            })?;
-            debug!("{name} listening on {addr}");
-            bound.push(Bound {
-                scenario: Arc::new(scenario),
-                name,
-                addr,
-                listener,
-            });
+            bound.push(
+                Bound::new(
+                    scenario,
+                    name,
+                    SocketAddr::new(self.host, port.unwrap_or(0)),
+                )
+                .await?,
+            );
         }
 
         let addresses = bound.iter().map(|b| (b.name.clone(), b.addr)).collect();
@@ -232,6 +207,27 @@ impl RunBuilder {
             task,
             stop_on_drop: StopOnDrop(end),
         })
+    }
+
+    /// Every scenario's name, checked to be present, valid and unique.
+    fn scenario_names(&self) -> Result<Vec<String>, StartError> {
+        if self.scenarios.is_empty() {
+            return Err(StartError::NoScenarios);
+        }
+        let mut seen = HashSet::new();
+        self.scenarios
+            .iter()
+            .map(|(scenario, _)| {
+                let name = scenario.name().ok_or(StartError::MissingName)?;
+                if !is_identifier(name) {
+                    return Err(StartError::InvalidName(name.to_owned()));
+                }
+                if !seen.insert(name) {
+                    return Err(StartError::DuplicateName(name.to_owned()));
+                }
+                Ok(name.to_owned())
+            })
+            .collect()
     }
 
     fn add(
@@ -323,6 +319,26 @@ struct Bound {
     listener: TcpListener,
 }
 
+impl Bound {
+    /// Listens on `addr` for `scenario`; port 0 picks a free one.
+    async fn new(scenario: Scenario, name: String, addr: SocketAddr) -> Result<Bound, StartError> {
+        let bind_error = |source| StartError::Bind {
+            scenario: name.clone(),
+            addr,
+            source,
+        };
+        let listener = TcpListener::bind(addr).await.map_err(bind_error)?;
+        let addr = listener.local_addr().map_err(bind_error)?;
+        debug!("{name} listening on {addr}");
+        Ok(Bound {
+            scenario: Arc::new(scenario),
+            name,
+            addr,
+            listener,
+        })
+    }
+}
+
 async fn drive(bound: Vec<Bound>, timeout: Duration, end: RunEnd) -> Report {
     let started = Instant::now();
     let unfinished = Arc::new(AtomicUsize::new(bound.len()));
@@ -366,11 +382,18 @@ async fn serve(
         addr,
         listener,
     } = bound;
-    let expected = scenario.connections.get();
-    let mut playing = JoinSet::new();
-    let mut accepted = 0;
-    let mut connections: Vec<ConnectionResult> = Vec::new();
-    let mut unexpected = Vec::new();
+    let mut server = Server {
+        expected: scenario.connections.get(),
+        scenario,
+        name,
+        addr,
+        started,
+        end,
+        playing: JoinSet::new(),
+        accepted: 0,
+        connections: Vec::new(),
+        unexpected: Vec::new(),
+    };
 
     loop {
         // Accepts first, so a connection already waiting when the run ends is
@@ -378,68 +401,111 @@ async fn serve(
         tokio::select! {
             biased;
             accept = listener.accept() => match accept {
-                Ok((stream, peer)) => {
-                    accepted += 1;
-                    if accepted <= expected {
-                        let label = format!("{name} connection {accepted}");
-                        info!("{label} accepted from {peer}");
-                        playing.spawn(engine::play(
-                            scenario.clone(),
-                            label,
-                            accepted,
-                            stream,
-                            started,
-                            end.clone(),
-                        ));
-                    } else {
-                        warn!("{name}: unexpected connection #{accepted} from {peer}, closing it");
-                        drop(stream);
-                        unexpected.push(ScenarioFailure::UnexpectedConnection {
-                            number: accepted,
-                            peer: Some(peer),
-                        });
-                    }
-                }
+                Ok((stream, peer)) => server.admit(stream, peer),
                 Err(err) => {
-                    // Back off, but never past the end of the run: accepts are
-                    // polled first, so a persistent error must not hide it.
-                    warn!("{name}: accepting a connection failed: {err}");
-                    tokio::select! {
-                        () = time::sleep(Duration::from_millis(100)) => {}
-                        _ = end.wait() => break,
+                    if server.pause_after_failed_accept(&err).await.is_break() {
+                        break;
                     }
                 }
             },
-            Some(result) = playing.join_next() => {
-                connections.extend(joined(result));
-                if connections.len() == expected && unfinished.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    end.trigger(RunOutcome::Finished);
+            Some(result) = server.playing.join_next() => {
+                server.record(result);
+                if server.all_ended() && unfinished.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    server.end.trigger(RunOutcome::Finished);
                 }
             }
-            _ = end.wait() => break,
+            _ = server.end.wait() => break,
         }
     }
     drop(listener);
+    server.finish().await
+}
 
-    while let Some(result) = playing.join_next().await {
-        connections.extend(joined(result));
+/// One scenario's accepted clients and what became of them.
+struct Server {
+    scenario: Arc<Scenario>,
+    name: String,
+    addr: SocketAddr,
+    expected: usize,
+    started: Instant,
+    end: RunEnd,
+    playing: JoinSet<ConnectionResult>,
+    accepted: usize,
+    connections: Vec<ConnectionResult>,
+    unexpected: Vec<ScenarioFailure>,
+}
+
+impl Server {
+    /// Plays the scenario on an expected connection; closes and records an
+    /// extra one.
+    fn admit(&mut self, stream: TcpStream, peer: SocketAddr) {
+        self.accepted += 1;
+        let name = &self.name;
+        if self.accepted > self.expected {
+            warn!(
+                "{name}: unexpected connection #{} from {peer}, closing it",
+                self.accepted
+            );
+            drop(stream);
+            self.unexpected.push(ScenarioFailure::UnexpectedConnection {
+                number: self.accepted,
+                peer: Some(peer),
+            });
+            return;
+        }
+        let label = format!("{name} connection {}", self.accepted);
+        info!("{label} accepted from {peer}");
+        self.playing.spawn(engine::play(
+            self.scenario.clone(),
+            label,
+            self.accepted,
+            stream,
+            self.started,
+            self.end.clone(),
+        ));
     }
-    connections.sort_by_key(|c| c.number);
 
-    let mut failures: Vec<_> = (accepted.min(expected) + 1..=expected)
-        .map(|connection| ScenarioFailure::NeverConnected {
-            connection,
-            of: expected,
-        })
-        .collect();
-    failures.extend(unexpected);
+    /// Waits a moment after a failed accept, but never past the end of the
+    /// run: accepts are polled first, so a persistent error must not hide it.
+    async fn pause_after_failed_accept(&self, err: &io::Error) -> ControlFlow<()> {
+        warn!("{}: accepting a connection failed: {err}", self.name);
+        tokio::select! {
+            () = time::sleep(Duration::from_millis(100)) => ControlFlow::Continue(()),
+            _ = self.end.wait() => ControlFlow::Break(()),
+        }
+    }
 
-    ScenarioResult {
-        warnings: scenario.warnings().to_vec(),
-        name,
-        address: addr,
-        connections,
-        failures,
-        expected_connections: expected,
+    fn record(&mut self, ended: Result<ConnectionResult, JoinError>) {
+        self.connections.extend(joined(ended));
+    }
+
+    /// Whether every expected connection has played its scenario.
+    fn all_ended(&self) -> bool {
+        self.connections.len() == self.expected
+    }
+
+    /// Waits for the connections still playing and builds the result.
+    async fn finish(mut self) -> ScenarioResult {
+        while let Some(result) = self.playing.join_next().await {
+            self.connections.extend(joined(result));
+        }
+        self.connections.sort_by_key(|c| c.number);
+
+        let mut failures: Vec<_> = (self.accepted.min(self.expected) + 1..=self.expected)
+            .map(|connection| ScenarioFailure::NeverConnected {
+                connection,
+                of: self.expected,
+            })
+            .collect();
+        failures.extend(self.unexpected);
+
+        ScenarioResult {
+            warnings: self.scenario.warnings().to_vec(),
+            name: self.name,
+            address: self.addr,
+            connections: self.connections,
+            failures,
+            expected_connections: self.expected,
+        }
     }
 }
