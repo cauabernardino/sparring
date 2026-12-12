@@ -11,7 +11,7 @@ use crate::fix::{
     spec::{FieldSpec, Matcher, Part, Rule},
 };
 
-const SESSION_KEYS: &[&str] = &["sender_comp_id", "target_comp_id"];
+const SESSION_KEYS: &[&str] = &["sender_comp_id", "target_comp_id", "heartbeat"];
 const MATCHERS: &[&str] = &["regex", "one_of", "present", "absent"];
 
 /// A message type a field map names.
@@ -117,7 +117,7 @@ impl Parser<'_> {
             _ => {
                 self.error(
                     node,
-                    "'session' must be 'none' or a map with sender_comp_id and target_comp_id",
+                    "'session' must be 'none' or a map with sender_comp_id, target_comp_id and heartbeat",
                 );
                 return Some(SessionConfig::default());
             }
@@ -132,7 +132,9 @@ impl Parser<'_> {
                 "sender_comp_id" => &mut session.sender_comp_id,
                 "target_comp_id" => &mut session.target_comp_id,
                 "heartbeat" => {
-                    self.error(key, "'heartbeat' is available from 0.2.0");
+                    if let Some(heartbeat) = self.heartbeat(value) {
+                        session.heartbeat = heartbeat;
+                    }
                     continue;
                 }
                 other => {
@@ -151,6 +153,23 @@ impl Parser<'_> {
             }
         }
         Some(session)
+    }
+
+    /// `on` or `off`. YAML 1.2 reads these as text. `true` and `false` also work.
+    fn heartbeat(&mut self, node: &MarkedYaml) -> Option<Heartbeat> {
+        let found = match &node.data {
+            YamlData::Value(Scalar::String(text)) if text == "on" => return Some(Heartbeat::On),
+            YamlData::Value(Scalar::String(text)) if text == "off" => return Some(Heartbeat::Off),
+            YamlData::Value(Scalar::Boolean(true)) => return Some(Heartbeat::On),
+            YamlData::Value(Scalar::Boolean(false)) => return Some(Heartbeat::Off),
+            YamlData::Value(Scalar::String(text)) => format!("'{text}'"),
+            _ => describe(node).to_owned(),
+        };
+        self.error(
+            node,
+            format!("'heartbeat' must be on or off, found {found}"),
+        );
+        None
     }
 
     /// A message written as `{ <MessageType>: { <Field>: <value or matcher> } }`.
@@ -263,7 +282,7 @@ impl Parser<'_> {
         let label = dictionary.field_label(tag);
         match message.body.map(|body| dictionary.placement(body, tag)) {
             Some(Placement::Group) => {
-                self.error(key, "repeating groups are available from 0.2.0");
+                self.error(key, "repeating groups are not supported yet");
                 return None;
             }
             Some(Placement::Unlisted) => {

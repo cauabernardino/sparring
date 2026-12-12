@@ -1,7 +1,16 @@
-//! FIX actions on one connection: decoding, the session, matching, captures
-//! and templates.
+//! FIX actions on one connection: decoding, the session and its timers,
+//! matching, captures and templates.
+//!
+//! While an action waits (`recv`, `pause`, `expect_close`), the connection
+//! reads all the time. The session checks and answers what arrives, and runs
+//! its timers. Messages for the actions wait in an inbox, in arrival order.
+//! A `send` only writes: it takes almost no time.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::{Bytes, BytesMut};
 use tokio::time::{self, Instant};
@@ -14,12 +23,13 @@ use crate::{
     fix::{
         codec::{FixCodec, FixMessage, wire_text},
         dictionary::{Dictionary, FixVersion},
+        heartbeat::{Due, Heartbeats},
         matcher::mismatch,
         session::{Reply, Session, outgoing},
         spec::{Expected, Outgoing, Value, fill},
     },
     report::{DetailKind, Direction, SessionMessage, Status, Warning},
-    scenario::FixSetup,
+    scenario::{Action, FixSetup, Heartbeat, RecvBody},
 };
 
 /// Per-connection FIX state.
@@ -28,6 +38,13 @@ pub(super) struct FixConnection {
     dictionary: Arc<Dictionary>,
     codec: FixCodec,
     session: Option<Session>,
+    /// `session.heartbeat`; `Off` without a session.
+    heartbeat: Heartbeat,
+    heartbeats: Heartbeats,
+    /// Messages for the actions, in arrival order.
+    inbox: VecDeque<FixMessage>,
+    /// How the client ended the connection, once it has.
+    client_gone: Option<Outcome>,
     captures: HashMap<String, FixMessage>,
     run_started: Instant,
     session_log: Vec<SessionMessage>,
@@ -43,6 +60,13 @@ impl FixConnection {
                 .session
                 .as_ref()
                 .map(|config| Session::new(setup.version, config)),
+            heartbeat: setup
+                .session
+                .as_ref()
+                .map_or(Heartbeat::Off, |config| config.heartbeat),
+            heartbeats: Heartbeats::default(),
+            inbox: VecDeque::new(),
+            client_gone: None,
             captures: HashMap::new(),
             run_started,
             session_log: Vec::new(),
@@ -68,7 +92,17 @@ impl FixConnection {
         });
     }
 
-    fn encode(&self, message: &FixMessage) -> BytesMut {
+    /// Encodes a message that sparring sends. A Logon with a HeartBtInt
+    /// starts the timers. A Logout stops them.
+    fn encode_sent(&mut self, message: &FixMessage) -> BytesMut {
+        let msg_type = message.msg_type().unwrap_or_default();
+        if Session::is_logout(msg_type) {
+            self.heartbeats.stop();
+        } else if let Some(interval) =
+            Session::heartbeat_interval(message).filter(|_| self.heartbeat == Heartbeat::On)
+        {
+            self.heartbeats.start(interval, Instant::now());
+        }
         let mut bytes = BytesMut::new();
         self.codec.encode(message, &mut bytes);
         bytes
@@ -99,30 +133,55 @@ impl FixConnection {
         })
     }
 
-    /// Runs the session's header checks on a received message and decides
-    /// who gets it: the actions, or the session alone (logged, maybe answered).
-    /// A session message goes to the actions when `expected` asks for its type.
-    fn screen(
+    /// Checks the header of a message when it arrives, and decides who gets it.
+    /// The actions get it through the inbox. Or the session takes it, logs it
+    /// and may answer it. A session message goes to the actions only when the
+    /// assertion that reads it is a `recv` for its type. `upcoming` is the
+    /// current action and the actions after it.
+    fn route(
         &mut self,
-        message: &FixMessage,
-        expected: Option<&Expected>,
-    ) -> Result<Screened, String> {
-        let Some(session) = self.session.as_mut() else {
-            return Ok(Screened::ForActions);
-        };
-        session.receive(message, &self.dictionary)?;
+        message: FixMessage,
+        upcoming: &[Action],
+    ) -> Result<Option<Reply>, Outcome> {
+        self.heartbeats.received(Instant::now());
         let msg_type = message.msg_type().unwrap_or_default();
-        let asked_for = expected.is_some_and(|expected| expected.msg_type.as_bytes() == msg_type);
-        if !Session::handles(msg_type) || asked_for {
-            return Ok(Screened::ForActions);
+        if Session::is_logout(msg_type) {
+            self.heartbeats.stop();
         }
-        let reply = session.reply(message);
-        self.log(Direction::In, message, message.to_string());
-        Ok(Screened::Handled(reply))
+        let Some(session) = self.session.as_mut() else {
+            self.inbox.push_back(message);
+            return Ok(None);
+        };
+        if let Err(problem) = session.receive(&message, &self.dictionary) {
+            return Err(Outcome::with(
+                Status::Failed,
+                DetailKind::Session,
+                format!("{problem}\n  received: {message}"),
+            ));
+        }
+
+        // Each message in the inbox goes to one assertion before this one.
+        let reader = upcoming
+            .iter()
+            .filter(|action| matches!(action, Action::Recv { .. } | Action::ExpectClose { .. }))
+            .nth(self.inbox.len());
+        let asked_for = matches!(
+            reader,
+            Some(Action::Recv { body: RecvBody::Fix(expected), .. })
+                if expected.msg_type.as_bytes() == msg_type
+        );
+        if !Session::handles(msg_type) || asked_for {
+            self.inbox.push_back(message);
+            return Ok(None);
+        }
+        let reply = session.reply(&message);
+        self.log(Direction::In, &message, message.to_string());
+        Ok(reply)
     }
 
-    /// Builds a reply with the session's header and logs it.
-    fn reply_bytes(&mut self, reply: Reply) -> BytesMut {
+    /// Builds a message that the session sends by itself, and logs it as
+    /// session traffic.
+    fn session_bytes(&mut self, reply: Reply) -> BytesMut {
         let message = outgoing(
             self.version,
             reply.msg_type,
@@ -130,17 +189,10 @@ impl FixConnection {
             &self.dictionary,
             self.session.as_mut(),
         );
-        let bytes = self.encode(&message);
+        let bytes = self.encode_sent(&message);
         self.log(Direction::Out, &message, wire_text(&bytes));
         bytes
     }
-}
-
-/// Who a received message is for.
-enum Screened {
-    ForActions,
-    /// The session took it, with the answer to send, if any.
-    Handled(Option<Reply>),
 }
 
 impl Connection {
@@ -165,20 +217,30 @@ impl Connection {
             &fix.dictionary,
             fix.session.as_mut(),
         );
-        self.send(&fix.encode(&message)).await
+        let bytes = fix.encode_sent(&message);
+        self.send_raw_fix(fix, &bytes).await
+    }
+
+    /// Writes bytes as they are. They count as traffic for the timers.
+    pub(super) async fn send_raw_fix(&mut self, fix: &mut FixConnection, bytes: &[u8]) -> Outcome {
+        match self.write_fix(fix, bytes).await {
+            Ok(()) => Outcome::passed(),
+            Err(outcome) => outcome,
+        }
     }
 
     pub(super) async fn recv_fix(
         &mut self,
         fix: &mut FixConnection,
+        upcoming: &[Action],
         expected: &Expected,
         timeout: Duration,
         capture: Option<&str>,
     ) -> Outcome {
-        let message = match time::timeout(timeout, self.next_match(fix, expected)).await {
-            Ok(Ok(message)) => message,
-            Ok(Err(outcome)) => return outcome,
-            Err(_) => {
+        let deadline = Instant::now() + timeout;
+        let message = match self.wait_fix(fix, upcoming, deadline, true).await {
+            Ok(Some(message)) => message,
+            Ok(None) => {
                 return Outcome::with(
                     Status::Failed,
                     DetailKind::Timeout,
@@ -190,7 +252,11 @@ impl Connection {
                     ),
                 );
             }
+            Err(outcome) => return outcome,
         };
+        if let Some(text) = mismatch(expected, &message, &fix.dictionary) {
+            return Outcome::with(Status::Failed, DetailKind::Mismatch, text);
+        }
 
         // A session message the scenario asked for: the session answers it
         // once it has passed.
@@ -199,8 +265,8 @@ impl Connection {
             .as_ref()
             .and_then(|session| session.reply(&message))
         {
-            let bytes = fix.reply_bytes(reply);
-            if let Err(outcome) = self.write(&bytes).await {
+            let bytes = fix.session_bytes(reply);
+            if let Err(outcome) = self.write_fix(fix, &bytes).await {
                 return outcome;
             }
         }
@@ -210,42 +276,55 @@ impl Connection {
         Outcome::passed()
     }
 
+    pub(super) async fn pause_fix(
+        &mut self,
+        fix: &mut FixConnection,
+        upcoming: &[Action],
+        duration: Duration,
+    ) -> Outcome {
+        let deadline = Instant::now() + duration;
+        match self.wait_fix(fix, upcoming, deadline, false).await {
+            Ok(_) => Outcome::passed(),
+            Err(outcome) => outcome,
+        }
+    }
+
     /// Waits for the client to close, answering session messages meanwhile.
     pub(super) async fn expect_close_fix(
         &mut self,
         fix: &mut FixConnection,
+        upcoming: &[Action],
         timeout: Duration,
     ) -> Outcome {
-        let closed = async {
-            match self.next_for_actions(fix, None).await {
-                Ok(message) => Outcome::with(
-                    Status::Failed,
-                    DetailKind::UnexpectedData,
-                    format!("expected the client to close, but it sent\n  received: {message}"),
-                ),
-                Err(outcome) if outcome.client_gone() && self.buffer.is_empty() => {
-                    Outcome::passed()
-                }
-                Err(outcome) => outcome,
-            }
-        };
-        time::timeout(timeout, closed).await.unwrap_or_else(|_| {
-            Outcome::with(
+        let deadline = Instant::now() + timeout;
+        match self.wait_fix(fix, upcoming, deadline, true).await {
+            Ok(Some(message)) => Outcome::with(
+                Status::Failed,
+                DetailKind::UnexpectedData,
+                format!("expected the client to close, but it sent\n  received: {message}"),
+            ),
+            Ok(None) => Outcome::with(
                 Status::Failed,
                 DetailKind::Timeout,
                 format!(
                     "client did not close the connection within {}",
                     format_duration(timeout)
                 ),
-            )
-        })
+            ),
+            Err(outcome) if outcome.client_gone() && self.buffer.is_empty() => Outcome::passed(),
+            Err(outcome) => outcome,
+        }
     }
 
     /// What the client sent after the last action. Session messages are
     /// recorded as session traffic; anything else is a warning.
     pub(super) fn leftover_fix(&mut self, fix: &mut FixConnection) -> Option<Warning> {
         self.read_available();
-        let mut unexpected = Vec::new();
+        let mut unexpected: Vec<String> = fix
+            .inbox
+            .drain(..)
+            .map(|message| format!("  received: {message}"))
+            .collect();
         while let Ok(Some(message)) = fix.codec.decode(&mut self.buffer) {
             if fix.session_handles(&message) {
                 fix.log(Direction::In, &message, message.to_string());
@@ -264,49 +343,60 @@ impl Connection {
         })
     }
 
-    /// The next message for the actions, checked against `expected`.
-    async fn next_match(
+    /// Reads and routes what arrives, and runs the timers, until `deadline`.
+    /// Then it returns `None`.
+    ///
+    /// With `for_message`, it returns the first message for the actions when
+    /// there is one. It fails when the client is gone and the inbox is empty.
+    async fn wait_fix(
         &mut self,
         fix: &mut FixConnection,
-        expected: &Expected,
-    ) -> Result<FixMessage, Outcome> {
-        let message = self.next_for_actions(fix, Some(expected)).await?;
-        match mismatch(expected, &message, &fix.dictionary) {
-            None => Ok(message),
-            Some(text) => Err(Outcome::with(Status::Failed, DetailKind::Mismatch, text)),
-        }
-    }
-
-    /// The next message the session leaves to the actions, answering the
-    /// ones it handles along the way.
-    async fn next_for_actions(
-        &mut self,
-        fix: &mut FixConnection,
-        expected: Option<&Expected>,
-    ) -> Result<FixMessage, Outcome> {
+        upcoming: &[Action],
+        deadline: Instant,
+        for_message: bool,
+    ) -> Result<Option<FixMessage>, Outcome> {
         loop {
-            let message = self.read_fix(&fix.codec).await?;
-            let screened = fix.screen(&message, expected).map_err(|problem| {
-                Outcome::with(
-                    Status::Failed,
-                    DetailKind::Session,
-                    format!("{problem}\n  received: {message}"),
-                )
-            })?;
-            match screened {
-                Screened::ForActions => return Ok(message),
-                Screened::Handled(Some(reply)) => self.write(&fix.reply_bytes(reply)).await?,
-                Screened::Handled(None) => {}
+            self.take_arrivals(fix, upcoming).await?;
+            if for_message {
+                if let Some(message) = fix.inbox.pop_front() {
+                    return Ok(Some(message));
+                }
+                if let Some(gone) = &fix.client_gone {
+                    return Err(gone.clone());
+                }
+            }
+
+            let timer = fix.heartbeats.next_at();
+            let reading = fix.client_gone.is_none();
+            tokio::select! {
+                () = time::sleep_until(deadline) => return Ok(None),
+                () = time::sleep_until(timer.unwrap_or(deadline)), if timer.is_some() => {
+                    self.on_timer(fix).await?;
+                }
+                read = self.fill(), if reading => {
+                    if let Err(outcome) = read {
+                        if !outcome.client_gone() {
+                            return Err(outcome);
+                        }
+                        fix.heartbeats.stop();
+                        fix.client_gone = Some(outcome);
+                    }
+                }
             }
         }
     }
 
-    /// The next complete message, reading more as needed.
-    async fn read_fix(&mut self, codec: &FixCodec) -> Result<FixMessage, Outcome> {
+    /// Decodes each complete message in the buffer and routes it. The
+    /// session's answers go out at once.
+    async fn take_arrivals(
+        &mut self,
+        fix: &mut FixConnection,
+        upcoming: &[Action],
+    ) -> Result<(), Outcome> {
         loop {
-            match codec.decode(&mut self.buffer) {
-                Ok(Some(message)) => return Ok(message),
-                Ok(None) => self.fill().await?,
+            let message = match fix.codec.decode(&mut self.buffer) {
+                Ok(Some(message)) => message,
+                Ok(None) => return Ok(()),
                 Err(garbled) => {
                     return Err(Outcome::with(
                         Status::Failed,
@@ -314,7 +404,50 @@ impl Connection {
                         format!("{}{}", garbled.reason, self.received_so_far()),
                     ));
                 }
+            };
+            if let Some(reply) = fix.route(message, upcoming)? {
+                let bytes = fix.session_bytes(reply);
+                self.write_fix(fix, &bytes).await?;
             }
         }
+    }
+
+    /// Sends what a fired timer asks for. A timeout sends a Logout and fails
+    /// the current action.
+    async fn on_timer(&mut self, fix: &mut FixConnection) -> Result<(), Outcome> {
+        let reply = match fix.heartbeats.due(Instant::now()) {
+            None => return Ok(()),
+            Some(Due::Heartbeat) => Reply::heartbeat(),
+            Some(Due::TestRequest(id)) => Reply::test_request(&id),
+            Some(Due::TimedOut {
+                after,
+                test_request,
+            }) => {
+                let bytes = fix.session_bytes(Reply::logout("heartbeat timeout"));
+                // The timeout is the failure to report, also when the client
+                // can no longer read the Logout.
+                let _ = self.write_fix(fix, &bytes).await;
+                let unanswered = test_request
+                    .map(|id| format!("; no answer to TestRequest {id}"))
+                    .unwrap_or_default();
+                return Err(Outcome::with(
+                    Status::Failed,
+                    DetailKind::Session,
+                    format!(
+                        "client sent nothing for {}{unanswered}",
+                        format_duration(after)
+                    ),
+                ));
+            }
+        };
+        let bytes = fix.session_bytes(reply);
+        self.write_fix(fix, &bytes).await
+    }
+
+    /// Writes bytes and resets the heartbeat timer.
+    async fn write_fix(&mut self, fix: &mut FixConnection, bytes: &[u8]) -> Result<(), Outcome> {
+        self.write(bytes).await?;
+        fix.heartbeats.sent(Instant::now());
+        Ok(())
     }
 }

@@ -1,8 +1,8 @@
-//! The minimal FIX session of 0.1.0: header checks on what the
-//! client sends, answers to logon, logout, heartbeats and test requests, and
-//! header stamping on what sparring sends.
+//! The FIX session: header checks on what the client sends, answers to
+//! logon, logout, heartbeats and test requests, and header stamping on what
+//! sparring sends. Its timers are in `heartbeat`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
@@ -23,6 +23,7 @@ const SENDER_COMP_ID: u32 = 49;
 const TARGET_COMP_ID: u32 = 56;
 const MSG_SEQ_NUM: u32 = 34;
 const SENDING_TIME: u32 = 52;
+const TEXT: u32 = 58;
 const TEST_REQ_ID: u32 = 112;
 const ENCRYPT_METHOD: u32 = 98;
 const HEART_BT_INT: u32 = 108;
@@ -61,6 +62,23 @@ impl Session {
             next_out: 1,
             next_in: None,
         }
+    }
+
+    pub(crate) fn is_logout(msg_type: &[u8]) -> bool {
+        msg_type == LOGOUT.as_bytes()
+    }
+
+    /// For a Logon, its HeartBtInt. A value that is not a whole number of
+    /// seconds counts as zero: no heartbeats.
+    pub(crate) fn heartbeat_interval(logon: &FixMessage) -> Option<Duration> {
+        if logon.msg_type()? != LOGON.as_bytes() {
+            return None;
+        }
+        let seconds = logon
+            .get(HEART_BT_INT)
+            .and_then(|value| std::str::from_utf8(value).ok()?.parse().ok())
+            .unwrap_or(0);
+        Some(Duration::from_secs(seconds))
     }
 
     /// Whether the session answers messages of this type by itself.
@@ -104,7 +122,7 @@ impl Session {
         };
         match self.next_in {
             Some(expected) if seq != expected => Err(format!(
-                "MsgSeqNum {seq}, expected {expected} (sequence gaps are handled from 0.2.0)"
+                "MsgSeqNum {seq}, expected {expected} (sequence gaps are not supported yet)"
             )),
             _ => {
                 self.next_in = Some(seq + 1);
@@ -167,10 +185,33 @@ impl Session {
     }
 }
 
-/// What the session sends back to a message it handles.
+/// A message the session sends by itself: an answer, or a timer's message.
 pub(crate) struct Reply {
     pub msg_type: &'static str,
     pub body: Vec<(u32, Bytes)>,
+}
+
+impl Reply {
+    pub(crate) fn heartbeat() -> Reply {
+        Reply {
+            msg_type: HEARTBEAT,
+            body: Vec::new(),
+        }
+    }
+
+    pub(crate) fn test_request(id: &str) -> Reply {
+        Reply {
+            msg_type: TEST_REQUEST,
+            body: vec![(TEST_REQ_ID, Bytes::copy_from_slice(id.as_bytes()))],
+        }
+    }
+
+    pub(crate) fn logout(text: &'static str) -> Reply {
+        Reply {
+            msg_type: LOGOUT,
+            body: vec![(TEXT, Bytes::from_static(text.as_bytes()))],
+        }
+    }
 }
 
 /// Builds an outgoing message: the stamped header (only BeginString and

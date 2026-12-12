@@ -69,11 +69,22 @@ pub(crate) struct FixSetup {
     pub session: Option<SessionConfig>,
 }
 
-/// CompIDs sparring uses and checks; unset ones mirror the client's.
+/// CompIDs sparring uses and checks (unset ones mirror the client's), and
+/// whether the session's timers run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SessionConfig {
     pub sender_comp_id: Option<String>,
     pub target_comp_id: Option<String>,
+    pub heartbeat: Heartbeat,
+}
+
+/// `session.heartbeat`: whether the session sends heartbeats and watches for
+/// a silent client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Heartbeat {
+    #[default]
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone)]

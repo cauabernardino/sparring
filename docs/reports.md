@@ -72,7 +72,7 @@ Report
 | `closed` | The client closed or reset the connection while sparring waited |
 | `unexpected_data` | The client sent data, but `expect_close` expected it to close the connection |
 | `garbled` | FIX: the bytes are not a correct frame (BodyLength, CheckSum, …) |
-| `session` | FIX: the session rejects the header (sequence number, CompIDs, BeginString, no Logon first) |
+| `session` | FIX: the session rejects the header (sequence number, CompIDs, BeginString, no Logon first), or the client sent nothing for too long ([heartbeats](fix.md#heartbeats-and-silent-clients)) |
 | `template` | FIX: a template reads a field that is not in the captured message |
 | `run_timeout`, `run_stopped`, `previous_failure` | The reason why an action failed or was skipped: the run timed out, the run stopped, or an earlier action failed |
 | `io` | An operating system error |

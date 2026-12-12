@@ -415,7 +415,7 @@ async fn the_logon_sets_the_incoming_sequence_and_gaps_fail() {
     assert_eq!(kind, DetailKind::Session);
     assert!(
         text.starts_with(
-            "MsgSeqNum 9, expected 8 (sequence gaps are handled from 0.2.0)\n  received: "
+            "MsgSeqNum 9, expected 8 (sequence gaps are not supported yet)\n  received: "
         ),
         "{text}"
     );
@@ -624,7 +624,7 @@ async fn a_logon_without_comp_ids_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn session_messages_after_the_last_action_are_traffic_not_warnings() {
+async fn session_messages_no_action_reads_are_traffic_not_warnings() {
     let yaml = r#"
 name: trailing
 protocol: fix44
@@ -648,9 +648,246 @@ actions:
     let report = run.finished().await;
     assert!(report.passed(), "{report}");
     assert_eq!(report.warnings().count(), 0, "{report}");
-    let last = report.scenarios[0].connections[0].session.last().unwrap();
+    // The session routes both on arrival: the Heartbeat is in before the
+    // Logon reply goes out, which waits for the recv to pass.
     assert_eq!(
-        (last.direction, last.message.as_str()),
-        (Direction::In, "Heartbeat")
+        traffic(&report),
+        [(Direction::In, "Heartbeat"), (Direction::Out, "Logon")]
     );
+}
+
+/// A Logon, then an idle pause long enough for every timer to fire. The
+/// timer tests take seconds: HeartBtInt counts whole seconds, so 1s is the
+/// shortest interval, and the timeout comes at 2.4s.
+const IDLE: &str = r#"
+name: idle
+protocol: fix44
+actions:
+  - recv: Logon
+  - pause: 3s
+"#;
+
+fn traffic(report: &Report) -> Vec<(Direction, &str)> {
+    report.scenarios[0].connections[0]
+        .session
+        .iter()
+        .map(|m| (m.direction, m.message.as_str()))
+        .collect()
+}
+
+impl Client {
+    /// Logs on with `HeartBtInt` and reads the Logon reply.
+    async fn log_on(address: SocketAddr, heart_bt_int: &str) -> Client {
+        let mut client = Client::connect(address, "FIX.4.4").await;
+        client.send("A", 1, &[(98, "0"), (108, heart_bt_int)]).await;
+        let reply = client.recv().await;
+        assert_eq!(get(&reply, 35), Some("A"));
+        client
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sparring_sends_heartbeats_while_the_client_is_idle() {
+    let (run, address) = start(IDLE).await;
+    let mut client = Client::log_on(address, "1").await;
+    for seq in 2..=3 {
+        let heartbeat = client.recv().await;
+        assert_eq!(get(&heartbeat, 35), Some("0"));
+        assert_eq!(get(&heartbeat, 112), None);
+        client.send("0", seq, &[]).await;
+    }
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    let sent = traffic(&report)
+        .iter()
+        .filter(|m| **m == (Direction::Out, "Heartbeat"))
+        .count();
+    assert!(sent >= 2, "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_client_gets_a_test_request_then_fails() {
+    let (run, address) = start(IDLE).await;
+    let mut client = Client::log_on(address, "1").await;
+    let heartbeat = client.recv().await;
+    assert_eq!(get(&heartbeat, 35), Some("0"));
+    let test_request = client.recv().await;
+    assert_eq!(get(&test_request, 35), Some("1"));
+    assert_eq!(get(&test_request, 112), Some("TEST-1"));
+    let logout = client.recv().await;
+    assert_eq!(get(&logout, 35), Some("5"));
+    assert_eq!(get(&logout, 58), Some("heartbeat timeout"));
+
+    let report = run.finished().await;
+    assert_eq!(
+        statuses(&report),
+        [
+            (ActionKind::Recv, Status::Passed),
+            (ActionKind::Pause, Status::Failed)
+        ]
+    );
+    assert_eq!(
+        failure(&report),
+        (
+            DetailKind::Session,
+            "client sent nothing for 2400ms; no answer to TestRequest TEST-1".to_owned()
+        )
+    );
+    assert_eq!(
+        traffic(&report),
+        [
+            (Direction::Out, "Logon"),
+            (Direction::Out, "Heartbeat"),
+            (Direction::Out, "TestRequest"),
+            (Direction::Out, "Logout"),
+        ]
+    );
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_answers_test_requests_passes() {
+    let (run, address) = start(IDLE).await;
+    let mut client = Client::log_on(address, "1").await;
+    let mut seq = 2;
+    let mut answered = 0;
+    while answered < 2 {
+        let message = client.recv().await;
+        if get(&message, 35) == Some("1") {
+            let id = get(&message, 112).unwrap().to_owned();
+            client.send("0", seq, &[(112, &id)]).await;
+            seq += 1;
+            answered += 1;
+        }
+    }
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    let requests = traffic(&report)
+        .iter()
+        .filter(|m| **m == (Direction::Out, "TestRequest"))
+        .count();
+    assert_eq!(requests, 2, "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heartbeat_off_turns_the_timers_off() {
+    let yaml = IDLE.replace(
+        "protocol: fix44",
+        "protocol: fix44\nsession:\n  heartbeat: off",
+    );
+    let (run, address) = start(&yaml).await;
+    let client = Client::log_on(address, "1").await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(traffic(&report), [(Direction::Out, "Logon")]);
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heart_bt_int_of_zero_turns_the_timers_off() {
+    let (run, address) = start(IDLE).await;
+    let client = Client::log_on(address, "0").await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(traffic(&report), [(Direction::Out, "Logon")]);
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_test_request_during_a_pause_is_answered_at_once() {
+    let (run, address) = start(IDLE).await;
+    let mut client = Client::log_on(address, "30").await;
+    let asked = std::time::Instant::now();
+    client.send("1", 2, &[(112, "T-1")]).await;
+    let heartbeat = client.recv().await;
+    assert_eq!(get(&heartbeat, 112), Some("T-1"));
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_during_a_pause_goes_to_the_following_recv() {
+    let yaml = r#"
+name: logout_later
+protocol: fix44
+actions:
+  - recv: Logon
+  - pause: 300ms
+  - recv: { Logout: { Text: bye } }
+  - expect_close
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("5", 2, &[(58, "bye")]).await;
+    let logout = client.recv().await;
+    assert_eq!(get(&logout, 35), Some("5"));
+    client.close().await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(
+        traffic(&report),
+        [(Direction::Out, "Logon"), (Direction::Out, "Logout")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_check_failure_during_a_pause_fails_the_pause() {
+    let yaml = r#"
+name: gap_in_pause
+protocol: fix44
+actions:
+  - recv: Logon
+  - pause: 2s
+  - recv: NewOrderSingle
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 5, ORDER).await;
+
+    let report = run.finished().await;
+    assert_eq!(
+        statuses(&report),
+        [
+            (ActionKind::Recv, Status::Passed),
+            (ActionKind::Pause, Status::Failed),
+            (ActionKind::Recv, Status::Skipped),
+        ]
+    );
+    let (kind, text) = failure(&report);
+    assert_eq!(kind, DetailKind::Session);
+    assert!(text.starts_with("MsgSeqNum 5, expected 2"), "{text}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_that_the_scenario_sends_stops_the_timers() {
+    let yaml = r#"
+name: logout_first
+protocol: fix44
+actions:
+  - recv: Logon
+  - send: Logout
+  - pause: 3s
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "1").await;
+    let logout = client.recv().await;
+    assert_eq!(get(&logout, 35), Some("5"));
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(traffic(&report), [(Direction::Out, "Logon")]);
+    drop(client);
 }
