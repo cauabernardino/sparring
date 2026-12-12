@@ -200,6 +200,20 @@ actions:
   - expect_close
 ```
 
+#### Turn the timers off
+
+Heartbeats are on by default. To turn them off, set `heartbeat: off`:
+
+```yaml
+protocol: fix44
+session:
+  heartbeat: off
+```
+
+Then sparring sends no Heartbeat or TestRequest, and a silent client does not fail. The session still answers and checks all messages. Turn the timers off when the test is not about heartbeats and the client stays idle for a long time. For example, a client that logs on with a small `HeartBtInt` but does not send heartbeats in the test.
+
+To script the heartbeats yourself, turn off the full session ([Turn off the session](#turn-off-the-session)).
+
 ### Who gets these messages
 
 The session reads continuously while an action waits for the client: during a `recv`, a `pause` or an `expect_close`. A `send` only writes, and takes almost no time. The session decides who gets each message when the message arrives. The decision depends on the next action that reads, a `recv` or an `expect_close`:
