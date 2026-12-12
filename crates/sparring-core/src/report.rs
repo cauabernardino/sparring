@@ -278,6 +278,15 @@ impl DetailKind {
     }
 }
 
+impl Detail {
+    pub(crate) fn new(kind: DetailKind, text: impl Into<String>) -> Detail {
+        Detail {
+            kind,
+            text: text.into(),
+        }
+    }
+}
+
 impl Warning {
     pub(crate) fn new(message: impl Into<String>) -> Warning {
         Warning {

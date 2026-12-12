@@ -7,12 +7,20 @@ use regex::Regex;
 
 use super::*;
 use crate::fix::{
-    dictionary::{Field, Placement},
+    dictionary::{Field, Member, Placement},
     spec::{FieldSpec, Matcher, Part, Rule},
 };
 
 const SESSION_KEYS: &[&str] = &["sender_comp_id", "target_comp_id"];
 const MATCHERS: &[&str] = &["regex", "one_of", "present", "absent"];
+
+/// A message type a field map names.
+struct MessageType<'d> {
+    name: String,
+    msg_type: String,
+    /// The dictionary's layout for it; `None` for custom types.
+    body: Option<&'d [Member]>,
+}
 
 /// Longest `MsgType` accepted for a type the dictionary doesn't define.
 const MAX_CUSTOM_MSG_TYPE: usize = 3;
@@ -147,102 +155,132 @@ impl Parser<'_> {
 
     /// A message written as `{ <MessageType>: { <Field>: <value or matcher> } }`.
     pub(super) fn field_map(&mut self, node: &MarkedYaml) -> Option<Arc<FixSpec>> {
-        let dictionary = match &self.protocol {
-            Some(Protocol::Fix(fix)) => Arc::clone(&fix.dictionary),
-            Some(Protocol::Raw) => {
-                self.error(
-                    node,
-                    "messages written as field maps need a FIX protocol, e.g. 'protocol: fix44'",
-                );
-                return None;
-            }
-            None => return None,
-        };
-        let YamlData::Mapping(map) = &node.data else {
-            return None;
-        };
-        let mut entries = map.iter();
-        let (Some((type_key, fields)), None) = (entries.next(), entries.next()) else {
-            self.error(
-                node,
-                "a FIX message is a map with one key, its type, e.g. 'NewOrderSingle: { ClOrdID: X }'",
-            );
-            return None;
-        };
-
-        let type_text = self.key_text(type_key)?;
-        let (name, msg_type, body) = if let Some(message) = dictionary
-            .message(&type_text)
-            .or_else(|| dictionary.message_by_type(&type_text))
-        {
-            (
-                message.name.clone(),
-                message.msg_type.clone(),
-                Some(message.body.as_slice()),
-            )
-        } else if type_text.len() <= MAX_CUSTOM_MSG_TYPE
-            && type_text.chars().all(|c| c.is_ascii_alphanumeric())
-        {
-            (type_text.clone(), type_text.clone(), None)
-        } else {
-            let known: Vec<&str> = dictionary.message_names().collect();
-            let hint = did_you_mean(&type_text, &known);
-            self.error(
-                type_key,
-                format!("unknown message type '{type_text}'{hint}"),
-            );
-            return None;
-        };
-
-        let mut specs = Vec::new();
+        let dictionary = self.fix_dictionary(node)?;
+        let (type_key, fields) = self.single_entry(
+            node,
+            "a FIX message is a map with one key, its type, e.g. 'NewOrderSingle: { ClOrdID: X }'",
+        )?;
+        let message = self.message_type(type_key, &dictionary)?;
         let field_nodes = match &fields.data {
             YamlData::Value(Scalar::Null) => None,
             YamlData::Mapping(map) => Some(map),
             _ => {
                 self.error(
                     fields,
-                    format!("the fields of {name} must be a map of Field: value"),
+                    format!(
+                        "the fields of {} must be a map of Field: value",
+                        message.name
+                    ),
                 );
                 return None;
             }
         };
-        for (key, value) in field_nodes.into_iter().flatten() {
-            let Some((tag, field)) = self.field_key(key, &dictionary) else {
-                continue;
-            };
-            let label = match field {
-                Some(field) => format!("{} ({tag})", field.name),
-                None => format!("tag {tag}"),
-            };
-            if let Some(body) = body {
-                match dictionary.placement(body, tag) {
-                    Placement::Field => {}
-                    Placement::Group => {
-                        self.error(key, "repeating groups are available from 0.2.0");
-                        continue;
-                    }
-                    Placement::Unlisted => {
-                        let at = self.location(key);
-                        self.warnings.push(Warning::new(format!(
-                            "{at}{label} is not part of {name} in the dictionary"
-                        )));
-                    }
-                }
+        let fields = field_nodes
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| self.field_spec(key, value, &message, &dictionary))
+            .collect();
+        Some(Arc::new(FixSpec {
+            name: message.name,
+            msg_type: message.msg_type,
+            fields,
+        }))
+    }
+
+    /// The dictionary of a FIX scenario; field maps are an error otherwise.
+    fn fix_dictionary(&mut self, node: &MarkedYaml) -> Option<Arc<Dictionary>> {
+        match &self.protocol {
+            Some(Protocol::Fix(fix)) => Some(Arc::clone(&fix.dictionary)),
+            Some(Protocol::Raw) => {
+                self.error(
+                    node,
+                    "messages written as field maps need a FIX protocol, e.g. 'protocol: fix44'",
+                );
+                None
             }
-            if let Some(rule) = self.rule(value, field, &label, &dictionary) {
-                specs.push(FieldSpec {
-                    tag,
-                    rule,
-                    at: position(value),
-                });
+            None => None,
+        }
+    }
+
+    /// The only key and value of a map, or `error` at the map.
+    fn single_entry<'n, 'y>(
+        &mut self,
+        node: &'n MarkedYaml<'y>,
+        error: &str,
+    ) -> Option<(&'n MarkedYaml<'y>, &'n MarkedYaml<'y>)> {
+        let YamlData::Mapping(map) = &node.data else {
+            return None;
+        };
+        let mut entries = map.iter();
+        match (entries.next(), entries.next()) {
+            (Some(entry), None) => Some(entry),
+            _ => {
+                self.error(node, error);
+                None
             }
         }
+    }
 
-        Some(Arc::new(FixSpec {
-            name,
-            msg_type,
-            fields: specs,
-        }))
+    /// A message type by dictionary name or `MsgType`, or a short custom one.
+    fn message_type<'d>(
+        &mut self,
+        key: &MarkedYaml,
+        dictionary: &'d Dictionary,
+    ) -> Option<MessageType<'d>> {
+        let text = self.key_text(key)?;
+        if let Some(message) = dictionary
+            .message(&text)
+            .or_else(|| dictionary.message_by_type(&text))
+        {
+            return Some(MessageType {
+                name: message.name.clone(),
+                msg_type: message.msg_type.clone(),
+                body: Some(&message.body),
+            });
+        }
+        if text.len() <= MAX_CUSTOM_MSG_TYPE && text.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Some(MessageType {
+                name: text.clone(),
+                msg_type: text,
+                body: None,
+            });
+        }
+        let known: Vec<&str> = dictionary.message_names().collect();
+        let hint = did_you_mean(&text, &known);
+        self.error(key, format!("unknown message type '{text}'{hint}"));
+        None
+    }
+
+    /// One `Field: value` entry, checked against the message's layout.
+    fn field_spec(
+        &mut self,
+        key: &MarkedYaml,
+        value: &MarkedYaml,
+        message: &MessageType,
+        dictionary: &Dictionary,
+    ) -> Option<FieldSpec> {
+        let (tag, field) = self.field_key(key, dictionary)?;
+        let label = dictionary.field_label(tag);
+        match message.body.map(|body| dictionary.placement(body, tag)) {
+            Some(Placement::Group) => {
+                self.error(key, "repeating groups are available from 0.2.0");
+                return None;
+            }
+            Some(Placement::Unlisted) => {
+                let at = self.location(key);
+                self.warnings.push(Warning::new(format!(
+                    "{at}{label} is not part of {} in the dictionary",
+                    message.name
+                )));
+            }
+            Some(Placement::Field) | None => {}
+        }
+        let rule = self.rule(value, field, &label, dictionary)?;
+        Some(FieldSpec {
+            tag,
+            rule,
+            at: position(value),
+        })
     }
 
     /// A message type named on its own (`recv: Logout`), with no fields listed.
@@ -320,64 +358,18 @@ impl Parser<'_> {
     }
 
     fn matcher(&mut self, node: &MarkedYaml, field: Option<&Field>) -> Option<Matcher> {
-        let YamlData::Mapping(map) = &node.data else {
-            return None;
-        };
-        let mut entries = map.iter();
-        let (Some((key, value)), None) = (entries.next(), entries.next()) else {
-            self.error(
-                node,
-                format!(
-                    "a matcher has exactly one key, one of: {}",
-                    MATCHERS.join(", ")
-                ),
-            );
-            return None;
-        };
+        let one_key = format!(
+            "a matcher has exactly one key, one of: {}",
+            MATCHERS.join(", ")
+        );
+        let (key, value) = self.single_entry(node, &one_key)?;
         let Some(name) = as_str(key) else {
             self.error(key, format!("keys must be text, found {}", describe(key)));
             return None;
         };
         match name {
-            "regex" => {
-                let Some(pattern) = as_str(value) else {
-                    self.error(
-                        value,
-                        format!("'regex' needs a pattern as text, found {}", describe(value)),
-                    );
-                    return None;
-                };
-                match Regex::new(pattern) {
-                    Ok(regex) => Some(Matcher::Regex(regex)),
-                    Err(err) => {
-                        self.error(value, format!("invalid regex: {err}"));
-                        None
-                    }
-                }
-            }
-            "one_of" => {
-                let YamlData::Sequence(items) = &value.data else {
-                    self.error(
-                        value,
-                        format!("'one_of' needs a list of values, found {}", describe(value)),
-                    );
-                    return None;
-                };
-                let mut values = Vec::with_capacity(items.len());
-                for item in items {
-                    match &item.data {
-                        YamlData::Value(scalar) if !matches!(scalar, Scalar::Null) => {
-                            let text = self.scalar_value(item, scalar);
-                            values.push(self.enum_value(item, field, text));
-                        }
-                        _ => self.error(
-                            item,
-                            format!("'one_of' takes plain values, found {}", describe(item)),
-                        ),
-                    }
-                }
-                Some(Matcher::OneOf(values))
-            }
+            "regex" => self.regex(value),
+            "one_of" => self.one_of(value, field),
             "present" | "absent" => {
                 if !matches!(value.data, YamlData::Value(Scalar::Null)) {
                     self.error(
@@ -397,6 +389,47 @@ impl Parser<'_> {
                 None
             }
         }
+    }
+
+    fn regex(&mut self, value: &MarkedYaml) -> Option<Matcher> {
+        let Some(pattern) = as_str(value) else {
+            self.error(
+                value,
+                format!("'regex' needs a pattern as text, found {}", describe(value)),
+            );
+            return None;
+        };
+        match Regex::new(pattern) {
+            Ok(regex) => Some(Matcher::Regex(regex)),
+            Err(err) => {
+                self.error(value, format!("invalid regex: {err}"));
+                None
+            }
+        }
+    }
+
+    fn one_of(&mut self, value: &MarkedYaml, field: Option<&Field>) -> Option<Matcher> {
+        let YamlData::Sequence(items) = &value.data else {
+            self.error(
+                value,
+                format!("'one_of' needs a list of values, found {}", describe(value)),
+            );
+            return None;
+        };
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            match &item.data {
+                YamlData::Value(scalar) if !matches!(scalar, Scalar::Null) => {
+                    let text = self.scalar_value(item, scalar);
+                    values.push(self.enum_value(item, field, text));
+                }
+                _ => self.error(
+                    item,
+                    format!("'one_of' takes plain values, found {}", describe(item)),
+                ),
+            }
+        }
+        Some(Matcher::OneOf(values))
     }
 
     /// The raw value for an enum field written by name; values the dictionary
@@ -458,36 +491,40 @@ fn template(text: &str, dictionary: &Dictionary) -> Result<Vec<Part>, String> {
         let close = after
             .find("}}")
             .ok_or_else(|| format!("'{{{{' in '{text}' has no closing '}}}}'"))?;
-        let inner = after[..close].trim();
-        let Some((capture, field)) = inner
-            .split_once('.')
-            .filter(|(capture, _)| is_identifier(capture))
-        else {
-            return Err(format!(
-                "'{{{{{inner}}}}}' must look like '{{{{capture.Field}}}}'"
-            ));
-        };
-        let tag = match field.parse::<u32>() {
-            Ok(tag) => tag,
-            Err(_) => match dictionary.field(field) {
-                Some(found) => found.tag,
-                None => {
-                    let known: Vec<&str> = dictionary.field_names().collect();
-                    let hint = did_you_mean(field, &known);
-                    return Err(format!(
-                        "unknown field '{field}' in '{{{{{inner}}}}}'{hint}"
-                    ));
-                }
-            },
-        };
-        parts.push(Part::Captured {
-            capture: capture.to_owned(),
-            tag,
-        });
+        parts.push(captured(after[..close].trim(), dictionary)?);
         rest = &after[close + 2..];
     }
     if !rest.is_empty() {
         parts.push(Part::Text(rest.to_owned()));
     }
     Ok(parts)
+}
+
+/// `capture.Field` (or `capture.38`) from inside `{{ }}`.
+fn captured(inner: &str, dictionary: &Dictionary) -> Result<Part, String> {
+    let Some((capture, field)) = inner
+        .split_once('.')
+        .filter(|(capture, _)| is_identifier(capture))
+    else {
+        return Err(format!(
+            "'{{{{{inner}}}}}' must look like '{{{{capture.Field}}}}'"
+        ));
+    };
+    let tag = match field.parse::<u32>() {
+        Ok(tag) => tag,
+        Err(_) => {
+            let Some(found) = dictionary.field(field) else {
+                let known: Vec<&str> = dictionary.field_names().collect();
+                let hint = did_you_mean(field, &known);
+                return Err(format!(
+                    "unknown field '{field}' in '{{{{{inner}}}}}'{hint}"
+                ));
+            };
+            found.tag
+        }
+    };
+    Ok(Part::Captured {
+        capture: capture.to_owned(),
+        tag,
+    })
 }

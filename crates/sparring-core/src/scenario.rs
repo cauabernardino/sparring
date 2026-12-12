@@ -24,7 +24,7 @@ use crate::fix::{
     dictionary::{Dictionary, FixVersion},
     spec::{Expected, FixSpec, Outgoing},
 };
-use crate::report::Warning;
+use crate::report::{ActionKind, Warning};
 
 /// Default for `recv` and `expect_close` timeouts.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -307,6 +307,18 @@ struct Declared<'y> {
     written: Option<Written>,
     node: &'y MarkedYaml<'y>,
     used: bool,
+}
+
+/// An option written next to an action kind: `timeout: 2s`, `as: order`.
+struct ActionOption<'m, 'y> {
+    name: &'m str,
+    key: &'m MarkedYaml<'y>,
+    value: &'m MarkedYaml<'y>,
+}
+
+struct ActionOptions {
+    timeout: Duration,
+    capture: Option<String>,
 }
 
 /// A message as the scenario writes it, before an action decides whether it
@@ -603,102 +615,23 @@ impl<'y> Parser<'_> {
         captures: &HashSet<String>,
     ) -> Option<Action> {
         let map = match &item.data {
-            YamlData::Value(Scalar::String(kind)) => {
-                return match kind.as_ref() {
-                    "close" => Some(Action::Close),
-                    "expect_close" => Some(Action::ExpectClose {
-                        timeout: DEFAULT_TIMEOUT,
-                    }),
-                    "send" | "recv" => {
-                        self.error(
-                            item,
-                            format!("'{kind}' needs a message, e.g. '{kind}: hello'"),
-                        );
-                        None
-                    }
-                    "pause" => {
-                        self.error(item, "'pause' needs a duration, e.g. 'pause: 500ms'");
-                        None
-                    }
-                    other => {
-                        self.unknown(item, "action", other, ACTION_KINDS);
-                        None
-                    }
-                };
-            }
+            YamlData::Value(Scalar::String(kind)) => return self.bare_action(item, kind),
             YamlData::Mapping(map) => map,
             _ => {
                 self.error(item, "an action looks like '- send: hello' or '- close'");
                 return None;
             }
         };
-
-        let mut kind: Option<(&str, &MarkedYaml)> = None;
-        let mut options = Vec::new();
-        for (key, value) in map {
-            let Some(name) = as_str(key) else {
-                self.error(key, format!("keys must be text, found {}", describe(key)));
-                continue;
-            };
-            if !ACTION_KINDS.contains(&name) {
-                options.push((name, key, value));
-            } else if let Some((first, _)) = kind {
-                self.error(
-                    key,
-                    format!("one action per list item; found '{first}' and '{name}'"),
-                );
-            } else {
-                kind = Some((name, value));
-            }
-        }
-
-        let Some((kind, value)) = kind else {
-            let mut explained = false;
-            for (name, key, _) in &options {
-                if !ACTION_OPTIONS.contains(name) {
-                    self.unknown(key, "action", name, ACTION_KINDS);
-                    explained = true;
-                }
-            }
-            if !explained {
-                self.error(
-                    item,
-                    format!("missing the action, one of: {}", ACTION_KINDS.join(", ")),
-                );
-            }
-            return None;
-        };
-
-        let takes_timeout = matches!(kind, "recv" | "expect_close");
-        let mut timeout = DEFAULT_TIMEOUT;
-        let mut capture = None;
-        for (name, key, option) in options {
-            match name {
-                "timeout" if takes_timeout => {
-                    if let Some(value) = self.duration(option, true) {
-                        timeout = value;
-                    }
-                }
-                "timeout" => self.error(key, format!("'{kind}' has no 'timeout'")),
-                "as" if kind != "recv" => self.error(key, format!("'{kind}' has no 'as'")),
-                "as" if matches!(self.protocol, Some(Protocol::Raw)) => {
-                    self.error(
-                        key,
-                        "'as' captures FIX messages; raw messages have no fields",
-                    );
-                }
-                "as" => capture = self.identifier(option, "capture name"),
-                other => self.unknown(key, "option", other, ACTION_OPTIONS),
-            }
-        }
+        let (kind, value, options) = self.action_parts(item, map)?;
+        let ActionOptions { timeout, capture } = self.action_options(kind, options);
 
         match kind {
-            "send" => {
+            ActionKind::Send => {
                 let (name, written) = self.message_ref(value, kind, messages)?;
                 let body = self.for_send(written, captures)?;
                 Some(Action::Send { name, body })
             }
-            "recv" => {
+            ActionKind::Recv => {
                 let (name, written) = self.message_ref(value, kind, messages)?;
                 let body = self.for_recv(value, &name, written)?;
                 Some(Action::Recv {
@@ -708,7 +641,7 @@ impl<'y> Parser<'_> {
                     capture,
                 })
             }
-            "pause" => {
+            ActionKind::Pause => {
                 let duration = self.duration(value, false)?;
                 if duration.is_zero() {
                     let at = self.location(value);
@@ -717,28 +650,129 @@ impl<'y> Parser<'_> {
                 }
                 Some(Action::Pause(duration))
             }
-            "close" | "expect_close" => {
+            ActionKind::Close | ActionKind::ExpectClose => {
                 if !matches!(value.data, YamlData::Value(Scalar::Null)) {
-                    self.error(value, format!("'{kind}' takes no value"));
+                    self.error(value, format!("'{}' takes no value", kind.as_str()));
                     return None;
                 }
-                Some(if kind == "close" {
+                Some(if kind == ActionKind::Close {
                     Action::Close
                 } else {
                     Action::ExpectClose { timeout }
                 })
             }
-            _ => unreachable!("kind is one of ACTION_KINDS"),
         }
+    }
+
+    /// An action written as a bare word: `- close`.
+    fn bare_action(&mut self, item: &MarkedYaml, kind: &str) -> Option<Action> {
+        match kind {
+            "close" => return Some(Action::Close),
+            "expect_close" => {
+                return Some(Action::ExpectClose {
+                    timeout: DEFAULT_TIMEOUT,
+                });
+            }
+            "send" | "recv" => self.error(
+                item,
+                format!("'{kind}' needs a message, e.g. '{kind}: hello'"),
+            ),
+            "pause" => self.error(item, "'pause' needs a duration, e.g. 'pause: 500ms'"),
+            other => self.unknown(item, "action", other, ACTION_KINDS),
+        }
+        None
+    }
+
+    /// The action kind, its value and its options, from an item written as a
+    /// map. Reports a missing, doubled or unknown kind.
+    fn action_parts<'m>(
+        &mut self,
+        item: &MarkedYaml,
+        map: &'m saphyr::AnnotatedMapping<'y, MarkedYaml<'y>>,
+    ) -> Option<(ActionKind, &'m MarkedYaml<'y>, Vec<ActionOption<'m, 'y>>)> {
+        let mut kind: Option<(ActionKind, &MarkedYaml)> = None;
+        let mut options = Vec::new();
+        for (key, value) in map {
+            let Some(name) = as_str(key) else {
+                self.error(key, format!("keys must be text, found {}", describe(key)));
+                continue;
+            };
+            match (kind_named(name), kind) {
+                (None, _) => options.push(ActionOption { name, key, value }),
+                (Some(_), Some((first, _))) => self.error(
+                    key,
+                    format!(
+                        "one action per list item; found '{}' and '{name}'",
+                        first.as_str()
+                    ),
+                ),
+                (Some(parsed), None) => kind = Some((parsed, value)),
+            }
+        }
+        if let Some((kind, value)) = kind {
+            return Some((kind, value, options));
+        }
+
+        let unknown: Vec<_> = options
+            .iter()
+            .filter(|option| !ACTION_OPTIONS.contains(&option.name))
+            .collect();
+        for option in &unknown {
+            self.unknown(option.key, "action", option.name, ACTION_KINDS);
+        }
+        if unknown.is_empty() {
+            self.error(
+                item,
+                format!("missing the action, one of: {}", ACTION_KINDS.join(", ")),
+            );
+        }
+        None
+    }
+
+    /// `timeout` and `as`, where the action `kind` takes them.
+    fn action_options(
+        &mut self,
+        kind: ActionKind,
+        options: Vec<ActionOption<'_, '_>>,
+    ) -> ActionOptions {
+        let takes_timeout = matches!(kind, ActionKind::Recv | ActionKind::ExpectClose);
+        let kind_name = kind.as_str();
+        let mut read = ActionOptions {
+            timeout: DEFAULT_TIMEOUT,
+            capture: None,
+        };
+        for ActionOption { name, key, value } in options {
+            match name {
+                "timeout" if takes_timeout => {
+                    if let Some(timeout) = self.duration(value, true) {
+                        read.timeout = timeout;
+                    }
+                }
+                "timeout" => self.error(key, format!("'{kind_name}' has no 'timeout'")),
+                "as" if kind != ActionKind::Recv => {
+                    self.error(key, format!("'{kind_name}' has no 'as'"));
+                }
+                "as" if matches!(self.protocol, Some(Protocol::Raw)) => {
+                    self.error(
+                        key,
+                        "'as' captures FIX messages; raw messages have no fields",
+                    );
+                }
+                "as" => read.capture = self.identifier(value, "capture name"),
+                other => self.unknown(key, "option", other, ACTION_OPTIONS),
+            }
+        }
+        read
     }
 
     /// The message an action names or writes inline, with its name.
     fn message_ref(
         &mut self,
         node: &MarkedYaml,
-        kind: &str,
+        kind: ActionKind,
         messages: &mut HashMap<String, Declared<'y>>,
     ) -> Option<(String, Written)> {
+        let kind = kind.as_str();
         match &node.data {
             YamlData::Value(Scalar::String(name)) => {
                 if let Some(declared) = messages.get_mut(name.as_ref()) {
@@ -960,6 +994,18 @@ fn scalar_text(scalar: &Scalar) -> String {
         Scalar::Integer(value) => value.to_string(),
         Scalar::FloatingPoint(value) => value.to_string(),
         Scalar::String(value) => value.to_string(),
+    }
+}
+
+/// The action kind a key names, if it names one.
+fn kind_named(word: &str) -> Option<ActionKind> {
+    match word {
+        "send" => Some(ActionKind::Send),
+        "recv" => Some(ActionKind::Recv),
+        "pause" => Some(ActionKind::Pause),
+        "close" => Some(ActionKind::Close),
+        "expect_close" => Some(ActionKind::ExpectClose),
+        _ => None,
     }
 }
 

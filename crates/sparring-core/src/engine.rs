@@ -36,6 +36,13 @@ struct Outcome {
 }
 
 impl Outcome {
+    /// The client closed or reset the connection while an action read.
+    fn client_gone(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| detail.kind == DetailKind::Closed)
+    }
+
     fn passed() -> Outcome {
         Outcome {
             status: Status::Passed,
@@ -46,12 +53,19 @@ impl Outcome {
     fn with(status: Status, kind: DetailKind, text: impl Into<String>) -> Outcome {
         Outcome {
             status,
-            detail: Some(Detail {
-                kind,
-                text: text.into(),
-            }),
+            detail: Some(Detail::new(kind, text)),
         }
     }
+}
+
+/// How a connection's actions ended.
+enum Ending {
+    /// Every action passed.
+    Completed,
+    /// Every action passed and the last one saw the client close.
+    ClientClosed,
+    /// An action didn't pass; the rest were skipped.
+    Stopped,
 }
 
 /// Runs every action in order, stopping at the first failure or when the run
@@ -68,6 +82,9 @@ pub(crate) async fn play(
     let mut connection = Connection {
         stream,
         buffer: BytesMut::with_capacity(8 * 1024),
+        label,
+        run_started,
+        end,
     };
     // Kept outside the action futures: a run that ends mid-action drops the
     // future, and the session traffic must survive it for the report.
@@ -75,91 +92,73 @@ pub(crate) async fn play(
         Protocol::Raw => None,
         Protocol::Fix(setup) => Some(fix::FixConnection::new(setup, run_started)),
     };
-    let mut results = Vec::with_capacity(scenario.actions.len());
-    let mut skip_reason = None;
-    let mut client_closed = false;
 
-    let mut actions = scenario.actions.iter().enumerate();
-    for (index, action) in actions.by_ref() {
-        let started = Instant::now();
-        let outcome = tokio::select! {
-            biased;
-            outcome = end.wait() => interrupted(outcome, action),
-            outcome = connection.perform(action, fix.as_mut()) => outcome,
-        };
-        debug!("{label}: {action} {}", outcome.status.as_str());
-        results.push(result(
-            index,
-            action,
-            &outcome,
-            started - run_started,
-            started.elapsed(),
-        ));
-
-        if outcome.status != Status::Passed {
-            skip_reason = Some(match outcome.detail {
-                Some(Detail {
-                    kind: kind @ (DetailKind::RunTimeout | DetailKind::RunStopped),
-                    ..
-                }) => {
-                    let text = if kind == DetailKind::RunTimeout {
-                        "run timed out"
-                    } else {
-                        "run stopped"
-                    };
-                    Detail {
-                        kind,
-                        text: text.to_owned(),
-                    }
-                }
-                _ => Detail {
-                    kind: DetailKind::PreviousFailure,
-                    text: "skipped after an earlier failure".to_owned(),
-                },
-            });
-            break;
-        }
-        client_closed = matches!(action, Action::ExpectClose { .. });
-    }
-
-    if let Some(reason) = &skip_reason {
-        for (index, action) in actions {
-            let outcome = Outcome {
-                status: Status::Skipped,
-                detail: Some(reason.clone()),
-            };
-            results.push(result(
-                index,
-                action,
-                &outcome,
-                run_started.elapsed(),
-                Duration::ZERO,
-            ));
-        }
-    }
-
+    let (actions, ending) = connection
+        .play_actions(&scenario.actions, fix.as_mut())
+        .await;
     let mut warnings = Vec::new();
-    if skip_reason.is_none() && !client_closed {
-        let leftover = match fix.as_mut() {
-            Some(fix) => connection.leftover_fix(fix, &label),
-            None => connection.leftover(&label),
-        };
-        warnings.extend(leftover);
+    match ending {
+        Ending::ClientClosed => {}
+        Ending::Completed => {
+            warnings.extend(match fix.as_mut() {
+                Some(fix) => connection.leftover_fix(fix),
+                None => connection.leftover(),
+            });
+            connection.close().await;
+        }
+        Ending::Stopped => connection.close().await,
     }
-    if !client_closed {
-        connection.close().await;
-    }
-    info!("{label} ended");
+    info!("{} ended", connection.label);
 
     ConnectionResult {
         number,
         peer,
-        actions: results,
+        actions,
         warnings,
         session: fix
             .map(fix::FixConnection::into_session_log)
             .unwrap_or_default(),
     }
+}
+
+/// Results for the actions from `from` on, skipped because of `stopped_by`.
+fn skipped<'a>(
+    actions: &'a [Action],
+    from: usize,
+    stopped_by: &Outcome,
+    run_started: Instant,
+) -> impl Iterator<Item = ActionResult> + 'a {
+    let skipped = Outcome {
+        status: Status::Skipped,
+        detail: Some(skip_reason(stopped_by.detail.as_ref())),
+    };
+    let at = run_started.elapsed();
+    actions
+        .iter()
+        .enumerate()
+        .skip(from)
+        .map(move |(index, action)| result(index, action, &skipped, at, Duration::ZERO))
+}
+
+/// Why the actions after one that didn't pass are skipped.
+fn skip_reason(failure: Option<&Detail>) -> Detail {
+    match failure.map(|detail| detail.kind) {
+        Some(DetailKind::RunTimeout) => Detail::new(DetailKind::RunTimeout, "run timed out"),
+        Some(DetailKind::RunStopped) => Detail::new(DetailKind::RunStopped, "run stopped"),
+        _ => Detail::new(
+            DetailKind::PreviousFailure,
+            "skipped after an earlier failure",
+        ),
+    }
+}
+
+/// A FIX body in a raw scenario: loading only builds them for FIX protocols.
+fn needs_fix(action: &Action) -> Outcome {
+    Outcome::with(
+        Status::Error,
+        DetailKind::Io,
+        format!("{action} needs a FIX protocol"),
+    )
 }
 
 fn interrupted(outcome: RunOutcome, action: &Action) -> Outcome {
@@ -204,56 +203,102 @@ struct Connection {
     stream: TcpStream,
     /// Bytes received and not yet consumed by an action.
     buffer: BytesMut,
+    /// `orders connection 2`, for logs and warnings.
+    label: String,
+    run_started: Instant,
+    end: RunEnd,
 }
 
 impl Connection {
+    /// Plays `actions` until one doesn't pass or the run ends, recording a
+    /// result for each, skipped ones included.
+    async fn play_actions(
+        &mut self,
+        actions: &[Action],
+        mut fix: Option<&mut fix::FixConnection>,
+    ) -> (Vec<ActionResult>, Ending) {
+        let (run_started, end) = (self.run_started, self.end.clone());
+        let mut results = Vec::with_capacity(actions.len());
+        for (index, action) in actions.iter().enumerate() {
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                biased;
+                outcome = end.wait() => interrupted(outcome, action),
+                outcome = self.perform(action, fix.as_deref_mut()) => outcome,
+            };
+            debug!("{}: {action} {}", self.label, outcome.status.as_str());
+            results.push(result(
+                index,
+                action,
+                &outcome,
+                started - run_started,
+                started.elapsed(),
+            ));
+
+            if outcome.status != Status::Passed {
+                results.extend(skipped(actions, index + 1, &outcome, run_started));
+                return (results, Ending::Stopped);
+            }
+        }
+        // Nothing may follow `expect_close` (the parser rejects it), so the
+        // last action tells whether the client closed.
+        let ending = match actions.last() {
+            Some(Action::ExpectClose { .. }) => Ending::ClientClosed,
+            _ => Ending::Completed,
+        };
+        (results, ending)
+    }
+
     /// Performs one action; `fix` is the FIX state when the scenario has one.
     async fn perform(&mut self, action: &Action, fix: Option<&mut fix::FixConnection>) -> Outcome {
-        match (action, fix) {
-            (Action::Send { body, .. }, fix) => match (body, fix) {
+        match action {
+            Action::Send { body, .. } => match (body, fix) {
                 (SendBody::Raw(bytes), _) => self.send(bytes).await,
                 (SendBody::Fix(outgoing), Some(fix)) => self.send_fix(fix, outgoing).await,
-                (SendBody::Fix(_), None) => not_fix(action),
+                (SendBody::Fix(_), None) => needs_fix(action),
             },
-            (
-                Action::Recv {
-                    body,
-                    timeout,
-                    capture,
-                    ..
-                },
-                fix,
-            ) => match (body, fix) {
+            Action::Recv {
+                body,
+                timeout,
+                capture,
+                ..
+            } => match (body, fix) {
                 (RecvBody::Raw(bytes), _) => self.recv(bytes, *timeout).await,
                 (RecvBody::Fix(expected), Some(fix)) => {
                     self.recv_fix(fix, expected, *timeout, capture.as_deref())
                         .await
                 }
-                (RecvBody::Fix(_), None) => not_fix(action),
+                (RecvBody::Fix(_), None) => needs_fix(action),
             },
-            (Action::Pause(duration), _) => {
+            Action::Pause(duration) => {
                 time::sleep(*duration).await;
                 Outcome::passed()
             }
             // Closing happens once the actions are over, after the leftover check.
-            (Action::Close, _) => Outcome::passed(),
-            (Action::ExpectClose { timeout }, Some(fix)) => {
-                self.expect_close_fix(fix, *timeout).await
-            }
-            (Action::ExpectClose { timeout }, None) => self.expect_close(*timeout).await,
+            Action::Close => Outcome::passed(),
+            Action::ExpectClose { timeout } => match fix {
+                Some(fix) => self.expect_close_fix(fix, *timeout).await,
+                None => self.expect_close(*timeout).await,
+            },
         }
     }
 
     async fn send(&mut self, bytes: &[u8]) -> Outcome {
+        match self.write(bytes).await {
+            Ok(()) => Outcome::passed(),
+            Err(outcome) => outcome,
+        }
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), Outcome> {
         trace!("send {}", hex(bytes));
         let written = async {
             self.stream.write_all(bytes).await?;
             self.stream.flush().await
         };
-        match written.await {
-            Ok(()) => Outcome::passed(),
-            Err(err) => Outcome::with(Status::Error, DetailKind::Io, err.to_string()),
-        }
+        written
+            .await
+            .map_err(|err| Outcome::with(Status::Error, DetailKind::Io, err.to_string()))
     }
 
     async fn recv(&mut self, expected: &[u8], timeout: Duration) -> Outcome {
@@ -361,8 +406,9 @@ impl Connection {
 
     /// Bytes the client sent that no action consumed, counting only what has
     /// arrived already: nothing waits for more.
-    fn leftover(&mut self, label: &str) -> Option<Warning> {
+    fn leftover(&mut self) -> Option<Warning> {
         self.read_available();
+        let label = &self.label;
         (!self.buffer.is_empty()).then(|| {
             Warning::with_detail(
                 format!(
@@ -407,15 +453,6 @@ impl Connection {
             )
         }
     }
-}
-
-/// A FIX message in a raw scenario: loading never builds one.
-fn not_fix(action: &Action) -> Outcome {
-    Outcome::with(
-        Status::Error,
-        DetailKind::Io,
-        format!("{action} needs a FIX protocol"),
-    )
 }
 
 fn is_reset(err: &io::Error) -> bool {

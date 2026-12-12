@@ -343,50 +343,61 @@ impl<'a, 'input> Loader<'a, 'input> {
     }
 
     fn fields(&mut self, root: Node<'a, 'input>) -> HashMap<u32, Field> {
-        let mut fields = HashMap::new();
+        let mut fields: HashMap<u32, Field> = HashMap::new();
         for node in section(root, "fields").filter(|node| node.has_tag_name("field")) {
-            let (Some(number), Some(name), Some(kind)) = (
-                self.required(node, "number"),
-                self.required(node, "name"),
-                self.required(node, "type"),
-            ) else {
+            let Some((tag, name, kind)) = self.field_attributes(node) else {
                 continue;
             };
-            let Ok(tag) = number.parse::<u32>() else {
-                self.error(
-                    node,
-                    format!("field '{name}' has number '{number}', not a positive integer"),
+            if let Some(existing) = fields.get(&tag) {
+                let message = format!(
+                    "tag {tag} is defined twice: '{}' and '{name}'",
+                    existing.name
                 );
-                continue;
-            };
-            if let Some(existing) = fields.get(&tag).map(|field: &Field| field.name.clone()) {
-                self.error(
-                    node,
-                    format!("tag {tag} is defined twice: '{existing}' and '{name}'"),
-                );
+                self.error(node, message);
                 continue;
             }
-            let values = node
-                .children()
-                .filter(|child| child.has_tag_name("value"))
-                .filter_map(|value| {
-                    let raw = self.required(value, "enum")?;
-                    let description = self.required(value, "description")?;
-                    Some((raw.to_owned(), description.to_owned()))
-                })
-                .collect();
-            self.tags_by_name.insert(name.to_owned(), tag);
-            fields.insert(
+            let field = Field {
                 tag,
-                Field {
-                    tag,
-                    name: name.to_owned(),
-                    kind: kind.to_owned(),
-                    values,
-                },
-            );
+                name: name.to_owned(),
+                kind: kind.to_owned(),
+                values: self.enum_values(node),
+            };
+            self.tags_by_name.insert(field.name.clone(), tag);
+            fields.insert(tag, field);
         }
         fields
+    }
+
+    /// The tag, name and type of a `<field number name type>`.
+    fn field_attributes(&mut self, node: Node<'a, 'input>) -> Option<(u32, &'a str, &'a str)> {
+        // All three are read before giving up, so each missing one is reported.
+        let (Some(number), Some(name), Some(kind)) = (
+            self.required(node, "number"),
+            self.required(node, "name"),
+            self.required(node, "type"),
+        ) else {
+            return None;
+        };
+        let Ok(tag) = number.parse::<u32>() else {
+            self.error(
+                node,
+                format!("field '{name}' has number '{number}', not a positive integer"),
+            );
+            return None;
+        };
+        Some((tag, name, kind))
+    }
+
+    /// The `<value enum description>`s of a field, as `(value, description)`.
+    fn enum_values(&mut self, node: Node<'a, 'input>) -> Vec<(String, String)> {
+        node.children()
+            .filter(|child| child.has_tag_name("value"))
+            .filter_map(|value| {
+                let raw = self.required(value, "enum")?;
+                let description = self.required(value, "description")?;
+                Some((raw.to_owned(), description.to_owned()))
+            })
+            .collect()
     }
 
     /// The members of a message, component, group, header or trailer, with

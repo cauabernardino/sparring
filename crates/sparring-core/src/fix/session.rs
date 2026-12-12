@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::fix::{
-    codec::{FixField, FixMessage},
+    codec::FixMessage,
     dictionary::{Dictionary, FixVersion},
 };
 use crate::scenario::SessionConfig;
@@ -113,35 +113,64 @@ impl Session {
         }
     }
 
-    /// The session's answer to a message it handles, as its type and body.
-    pub(crate) fn reply(&self, message: &FixMessage) -> Option<(&'static str, Vec<(u32, Bytes)>)> {
-        let echo = |tag| {
-            message
-                .get(tag)
-                .map(|value| (tag, Bytes::copy_from_slice(value)))
+    /// The session's answer to a message it handles.
+    pub(crate) fn reply(&self, message: &FixMessage) -> Option<Reply> {
+        let msg_type = message.msg_type()?;
+        let (reply_type, body) = if msg_type == LOGON.as_bytes() {
+            (LOGON, self.logon_reply(message))
+        } else if msg_type == TEST_REQUEST.as_bytes() {
+            (HEARTBEAT, echo(message, TEST_REQ_ID).into_iter().collect())
+        } else if msg_type == LOGOUT.as_bytes() {
+            (LOGOUT, Vec::new())
+        } else {
+            return None;
         };
-        match message.msg_type()? {
-            msg_type if msg_type == LOGON.as_bytes() => {
-                let mut body = vec![(ENCRYPT_METHOD, Bytes::from_static(b"0"))];
-                body.extend(echo(HEART_BT_INT));
-                if message.get(RESET_SEQ_NUM_FLAG) == Some(b"Y") {
-                    body.push((RESET_SEQ_NUM_FLAG, Bytes::from_static(b"Y")));
-                }
-                if self.version == FixVersion::Fix50Sp2 {
-                    body.push((
-                        DEFAULT_APPL_VER_ID,
-                        Bytes::from_static(FIX50SP2_APPL_VER_ID.as_bytes()),
-                    ));
-                }
-                Some((LOGON, body))
-            }
-            msg_type if msg_type == TEST_REQUEST.as_bytes() => {
-                Some((HEARTBEAT, echo(TEST_REQ_ID).into_iter().collect()))
-            }
-            msg_type if msg_type == LOGOUT.as_bytes() => Some((LOGOUT, Vec::new())),
-            _ => None,
-        }
+        Some(Reply {
+            msg_type: reply_type,
+            body,
+        })
     }
+
+    fn logon_reply(&self, logon: &FixMessage) -> Vec<(u32, Bytes)> {
+        let mut body = vec![(ENCRYPT_METHOD, Bytes::from_static(b"0"))];
+        body.extend(echo(logon, HEART_BT_INT));
+        if logon.get(RESET_SEQ_NUM_FLAG) == Some(b"Y") {
+            body.push((RESET_SEQ_NUM_FLAG, Bytes::from_static(b"Y")));
+        }
+        if self.version == FixVersion::Fix50Sp2 {
+            body.push((
+                DEFAULT_APPL_VER_ID,
+                Bytes::from_static(FIX50SP2_APPL_VER_ID.as_bytes()),
+            ));
+        }
+        body
+    }
+
+    /// The header fields the session owns for the next outgoing message,
+    /// using up its sequence number.
+    fn stamps(&mut self) -> Vec<(u32, Bytes)> {
+        let mut stamps = Vec::with_capacity(4);
+        stamps.extend(
+            self.sender
+                .clone()
+                .map(|id| (SENDER_COMP_ID, Bytes::from(id))),
+        );
+        stamps.extend(
+            self.target
+                .clone()
+                .map(|id| (TARGET_COMP_ID, Bytes::from(id))),
+        );
+        stamps.push((MSG_SEQ_NUM, Bytes::from(self.next_out.to_string())));
+        stamps.push((SENDING_TIME, Bytes::from(sending_time(SystemTime::now()))));
+        self.next_out += 1;
+        stamps
+    }
+}
+
+/// What the session sends back to a message it handles.
+pub(crate) struct Reply {
+    pub msg_type: &'static str,
+    pub body: Vec<(u32, Bytes)>,
 }
 
 /// Builds an outgoing message: the stamped header (only BeginString and
@@ -154,30 +183,14 @@ pub(crate) fn outgoing(
     dictionary: &Dictionary,
     session: Option<&mut Session>,
 ) -> FixMessage {
-    let mut stamps: Vec<(u32, Bytes)> = vec![
+    let mut stamps = vec![
         (
             BEGIN_STRING,
             Bytes::from_static(version.begin_string().as_bytes()),
         ),
         (MSG_TYPE, Bytes::copy_from_slice(msg_type.as_bytes())),
     ];
-    if let Some(session) = session {
-        stamps.extend(
-            session
-                .sender
-                .clone()
-                .map(|id| (SENDER_COMP_ID, Bytes::from(id))),
-        );
-        stamps.extend(
-            session
-                .target
-                .clone()
-                .map(|id| (TARGET_COMP_ID, Bytes::from(id))),
-        );
-        stamps.push((MSG_SEQ_NUM, Bytes::from(session.next_out.to_string())));
-        stamps.push((SENDING_TIME, Bytes::from(sending_time(SystemTime::now()))));
-        session.next_out += 1;
-    }
+    stamps.extend(session.map(Session::stamps).unwrap_or_default());
 
     let (overrides, rest): (Vec<_>, Vec<_>) = fields
         .into_iter()
@@ -185,26 +198,25 @@ pub(crate) fn outgoing(
     let (other_header, body): (Vec<_>, Vec<_>) = rest
         .into_iter()
         .partition(|(tag, _)| dictionary.is_header_field(*tag));
-    let value_of = |tag: u32| {
-        let given = overrides.iter().find(|(given, _)| *given == tag);
-        given
-            .or_else(|| stamps.iter().find(|(stamped, _)| *stamped == tag))
-            .map(|(_, value)| (tag, value.clone()))
-    };
-    let header: Vec<_> = STAMPED.into_iter().filter_map(value_of).collect();
+    let header = STAMPED.into_iter().filter_map(|tag| {
+        let value = value_of(&overrides, tag).or_else(|| value_of(&stamps, tag))?;
+        Some((tag, value))
+    });
+    FixMessage::from_fields(header.chain(other_header).chain(body))
+}
 
-    FixMessage {
-        fields: header
-            .into_iter()
-            .chain(other_header)
-            .chain(body)
-            .map(|(tag, value)| FixField {
-                tag,
-                value,
-                in_group: false,
-            })
-            .collect(),
-    }
+/// A field of `message` to send back as it came.
+fn echo(message: &FixMessage, tag: u32) -> Option<(u32, Bytes)> {
+    message
+        .get(tag)
+        .map(|value| (tag, Bytes::copy_from_slice(value)))
+}
+
+fn value_of(fields: &[(u32, Bytes)], tag: u32) -> Option<Bytes> {
+    fields
+        .iter()
+        .find(|(field, _)| *field == tag)
+        .map(|(_, value)| value.clone())
 }
 
 fn check_comp_id(

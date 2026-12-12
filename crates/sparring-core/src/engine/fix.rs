@@ -15,7 +15,7 @@ use crate::{
         codec::{FixCodec, FixMessage, wire_text},
         dictionary::{Dictionary, FixVersion},
         matcher::mismatch,
-        session::{Session, outgoing},
+        session::{Reply, Session, outgoing},
         spec::{Expected, Outgoing, Value, fill},
     },
     report::{DetailKind, Direction, SessionMessage, Status, Warning},
@@ -78,14 +78,69 @@ impl FixConnection {
     fn session_handles(&self, message: &FixMessage) -> bool {
         self.session.is_some() && Session::handles(message.msg_type().unwrap_or_default())
     }
+
+    /// A value to send, with templates filled from the captures.
+    fn fill_value(&self, value: &Value) -> Result<Bytes, Outcome> {
+        let parts = match value {
+            Value::Text(text) => return Ok(Bytes::copy_from_slice(text.as_bytes())),
+            Value::Template(parts) => parts,
+        };
+        let lookup = |capture: &str, tag| self.captures.get(capture)?.get(tag);
+        fill(parts, lookup).map(Bytes::from).map_err(|unfilled| {
+            Outcome::with(
+                Status::Failed,
+                DetailKind::Template,
+                format!(
+                    "{} has no {}",
+                    unfilled.capture,
+                    self.dictionary.field_label(unfilled.tag)
+                ),
+            )
+        })
+    }
+
+    /// Runs the session's header checks on a received message and decides
+    /// who gets it: the actions, or the session alone (logged, maybe answered).
+    /// A session message goes to the actions when `expected` asks for its type.
+    fn screen(
+        &mut self,
+        message: &FixMessage,
+        expected: Option<&Expected>,
+    ) -> Result<Screened, String> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(Screened::ForActions);
+        };
+        session.receive(message, &self.dictionary)?;
+        let msg_type = message.msg_type().unwrap_or_default();
+        let asked_for = expected.is_some_and(|expected| expected.msg_type.as_bytes() == msg_type);
+        if !Session::handles(msg_type) || asked_for {
+            return Ok(Screened::ForActions);
+        }
+        let reply = session.reply(message);
+        self.log(Direction::In, message, message.to_string());
+        Ok(Screened::Handled(reply))
+    }
+
+    /// Builds a reply with the session's header and logs it.
+    fn reply_bytes(&mut self, reply: Reply) -> BytesMut {
+        let message = outgoing(
+            self.version,
+            reply.msg_type,
+            reply.body,
+            &self.dictionary,
+            self.session.as_mut(),
+        );
+        let bytes = self.encode(&message);
+        self.log(Direction::Out, &message, wire_text(&bytes));
+        bytes
+    }
 }
 
-/// What the session made of a received message.
-enum Received {
-    /// For the actions to judge.
-    Message(FixMessage),
-    /// Answered by the session; the actions never see it.
-    Handled,
+/// Who a received message is for.
+enum Screened {
+    ForActions,
+    /// The session took it, with the answer to send, if any.
+    Handled(Option<Reply>),
 }
 
 impl Connection {
@@ -94,30 +149,15 @@ impl Connection {
         fix: &mut FixConnection,
         message: &Outgoing,
     ) -> Outcome {
-        let mut fields = Vec::with_capacity(message.fields.len());
-        for (tag, value) in &message.fields {
-            let value = match value {
-                Value::Text(text) => Bytes::copy_from_slice(text.as_bytes()),
-                Value::Template(parts) => {
-                    let lookup = |capture: &str, tag| fix.captures.get(capture)?.get(tag);
-                    match fill(parts, lookup) {
-                        Ok(value) => Bytes::from(value),
-                        Err(unfilled) => {
-                            return Outcome::with(
-                                Status::Failed,
-                                DetailKind::Template,
-                                format!(
-                                    "{} has no {}",
-                                    unfilled.capture,
-                                    fix.dictionary.field_label(unfilled.tag)
-                                ),
-                            );
-                        }
-                    }
-                }
-            };
-            fields.push((*tag, value));
-        }
+        let fields = message
+            .fields
+            .iter()
+            .map(|(tag, value)| Ok((*tag, fix.fill_value(value)?)))
+            .collect::<Result<Vec<_>, Outcome>>();
+        let fields = match fields {
+            Ok(fields) => fields,
+            Err(outcome) => return outcome,
+        };
         let message = outgoing(
             fix.version,
             &message.msg_type,
@@ -135,20 +175,7 @@ impl Connection {
         timeout: Duration,
         capture: Option<&str>,
     ) -> Outcome {
-        let received = async {
-            loop {
-                let message = match self.next_fix(fix, Some(expected)).await {
-                    Ok(Received::Message(message)) => message,
-                    Ok(Received::Handled) => continue,
-                    Err(outcome) => return Err(outcome),
-                };
-                if let Some(text) = mismatch(expected, &message, &fix.dictionary) {
-                    return Err(Outcome::with(Status::Failed, DetailKind::Mismatch, text));
-                }
-                return Ok(message);
-            }
-        };
-        let message = match time::timeout(timeout, received).await {
+        let message = match time::timeout(timeout, self.next_match(fix, expected)).await {
             Ok(Ok(message)) => message,
             Ok(Err(outcome)) => return outcome,
             Err(_) => {
@@ -172,8 +199,8 @@ impl Connection {
             .as_ref()
             .and_then(|session| session.reply(&message))
         {
-            let outcome = self.reply(fix, reply).await;
-            if outcome.status != Status::Passed {
+            let bytes = fix.reply_bytes(reply);
+            if let Err(outcome) = self.write(&bytes).await {
                 return outcome;
             }
         }
@@ -190,26 +217,16 @@ impl Connection {
         timeout: Duration,
     ) -> Outcome {
         let closed = async {
-            loop {
-                match self.next_fix(fix, None).await {
-                    Ok(Received::Handled) => {}
-                    Ok(Received::Message(message)) => {
-                        return Outcome::with(
-                            Status::Failed,
-                            DetailKind::UnexpectedData,
-                            format!(
-                                "expected the client to close, but it sent\n  received: {message}"
-                            ),
-                        );
-                    }
-                    Err(Outcome {
-                        detail: Some(detail),
-                        ..
-                    }) if detail.kind == DetailKind::Closed && self.buffer.is_empty() => {
-                        return Outcome::passed();
-                    }
-                    Err(outcome) => return outcome,
+            match self.next_for_actions(fix, None).await {
+                Ok(message) => Outcome::with(
+                    Status::Failed,
+                    DetailKind::UnexpectedData,
+                    format!("expected the client to close, but it sent\n  received: {message}"),
+                ),
+                Err(outcome) if outcome.client_gone() && self.buffer.is_empty() => {
+                    Outcome::passed()
                 }
+                Err(outcome) => outcome,
             }
         };
         time::timeout(timeout, closed).await.unwrap_or_else(|_| {
@@ -226,7 +243,7 @@ impl Connection {
 
     /// What the client sent after the last action. Session messages are
     /// recorded as session traffic; anything else is a warning.
-    pub(super) fn leftover_fix(&mut self, fix: &mut FixConnection, label: &str) -> Option<Warning> {
+    pub(super) fn leftover_fix(&mut self, fix: &mut FixConnection) -> Option<Warning> {
         self.read_available();
         let mut unexpected = Vec::new();
         while let Ok(Some(message)) = fix.codec.decode(&mut self.buffer) {
@@ -241,23 +258,54 @@ impl Connection {
         }
         (!unexpected.is_empty()).then(|| {
             Warning::with_detail(
-                format!("{label}: unexpected data after last action"),
+                format!("{}: unexpected data after last action", self.label),
                 unexpected.join("\n"),
             )
         })
     }
 
-    /// The next message from the client after the session's header checks.
-    /// Session messages are answered here unless `expected` is a `recv` for
-    /// that very type.
-    async fn next_fix(
+    /// The next message for the actions, checked against `expected`.
+    async fn next_match(
+        &mut self,
+        fix: &mut FixConnection,
+        expected: &Expected,
+    ) -> Result<FixMessage, Outcome> {
+        let message = self.next_for_actions(fix, Some(expected)).await?;
+        match mismatch(expected, &message, &fix.dictionary) {
+            None => Ok(message),
+            Some(text) => Err(Outcome::with(Status::Failed, DetailKind::Mismatch, text)),
+        }
+    }
+
+    /// The next message the session leaves to the actions, answering the
+    /// ones it handles along the way.
+    async fn next_for_actions(
         &mut self,
         fix: &mut FixConnection,
         expected: Option<&Expected>,
-    ) -> Result<Received, Outcome> {
-        let message = loop {
-            match fix.codec.decode(&mut self.buffer) {
-                Ok(Some(message)) => break message,
+    ) -> Result<FixMessage, Outcome> {
+        loop {
+            let message = self.read_fix(&fix.codec).await?;
+            let screened = fix.screen(&message, expected).map_err(|problem| {
+                Outcome::with(
+                    Status::Failed,
+                    DetailKind::Session,
+                    format!("{problem}\n  received: {message}"),
+                )
+            })?;
+            match screened {
+                Screened::ForActions => return Ok(message),
+                Screened::Handled(Some(reply)) => self.write(&fix.reply_bytes(reply)).await?,
+                Screened::Handled(None) => {}
+            }
+        }
+    }
+
+    /// The next complete message, reading more as needed.
+    async fn read_fix(&mut self, codec: &FixCodec) -> Result<FixMessage, Outcome> {
+        loop {
+            match codec.decode(&mut self.buffer) {
+                Ok(Some(message)) => return Ok(message),
                 Ok(None) => self.fill().await?,
                 Err(garbled) => {
                     return Err(Outcome::with(
@@ -267,48 +315,6 @@ impl Connection {
                     ));
                 }
             }
-        };
-
-        let Some(session) = fix.session.as_mut() else {
-            return Ok(Received::Message(message));
-        };
-        if let Err(problem) = session.receive(&message, &fix.dictionary) {
-            return Err(Outcome::with(
-                Status::Failed,
-                DetailKind::Session,
-                format!("{problem}\n  received: {message}"),
-            ));
         }
-        let msg_type = message.msg_type().unwrap_or_default();
-        let asked_for = expected.is_some_and(|expected| expected.msg_type.as_bytes() == msg_type);
-        if !Session::handles(msg_type) || asked_for {
-            return Ok(Received::Message(message));
-        }
-        let reply = session.reply(&message);
-        fix.log(Direction::In, &message, message.to_string());
-        if let Some(reply) = reply {
-            let outcome = self.reply(fix, reply).await;
-            if outcome.status != Status::Passed {
-                return Err(outcome);
-            }
-        }
-        Ok(Received::Handled)
-    }
-
-    async fn reply(
-        &mut self,
-        fix: &mut FixConnection,
-        (msg_type, body): (&str, Vec<(u32, Bytes)>),
-    ) -> Outcome {
-        let message = outgoing(
-            fix.version,
-            msg_type,
-            body,
-            &fix.dictionary,
-            fix.session.as_mut(),
-        );
-        let bytes = fix.encode(&message);
-        fix.log(Direction::Out, &message, wire_text(&bytes));
-        self.send(&bytes).await
     }
 }

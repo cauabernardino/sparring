@@ -24,45 +24,23 @@ pub(crate) fn mismatch(
         ));
     }
 
-    let mut failures = Vec::new();
-    for (tag, expect) in &expected.fields {
-        let got = message.get(*tag);
-        let matches = match (expect, got) {
-            (Expect::Matching(Matcher::Absent), got) => got.is_none(),
-            (_, None) => false,
-            (Expect::Equals(value), Some(got)) => got == value.as_bytes(),
-            (Expect::Matching(Matcher::OneOf(values)), Some(got)) => {
-                values.iter().any(|value| got == value.as_bytes())
-            }
-            (Expect::Matching(Matcher::Regex(regex)), Some(got)) => {
-                std::str::from_utf8(got).is_ok_and(|got| regex.is_match(got))
-            }
-            (Expect::Matching(Matcher::Present), Some(_)) => true,
-        };
-        if matches {
-            continue;
-        }
-
-        let show = |value: &[u8]| shown(dictionary, *tag, value);
-        let wanted = match expect {
-            Expect::Equals(value) => show(value.as_bytes()),
-            Expect::Matching(Matcher::OneOf(values)) => {
-                let values: Vec<String> = values.iter().map(|v| show(v.as_bytes())).collect();
-                format!("one of {}", values.join(", "))
-            }
-            Expect::Matching(Matcher::Regex(regex)) => format!("to match /{regex}/"),
-            Expect::Matching(Matcher::Present) => "present".to_owned(),
-            Expect::Matching(Matcher::Absent) => "absent".to_owned(),
-        };
-        let got = match got {
-            Some(value) => format!("got {}", show(value)),
-            None => "missing".to_owned(),
-        };
-        failures.push(format!(
-            "  {}: expected {wanted}; {got}",
-            dictionary.field_label(*tag)
-        ));
-    }
+    let failures: Vec<String> = expected
+        .fields
+        .iter()
+        .filter(|(tag, expect)| !accepts(expect, message.get(*tag)))
+        .map(|(tag, expect)| {
+            let show = |value: &[u8]| shown(dictionary, *tag, value);
+            let got = match message.get(*tag) {
+                Some(value) => format!("got {}", show(value)),
+                None => "missing".to_owned(),
+            };
+            format!(
+                "  {}: expected {}; {got}",
+                dictionary.field_label(*tag),
+                wanted(expect, show)
+            )
+        })
+        .collect();
 
     (!failures.is_empty()).then(|| {
         format!(
@@ -72,6 +50,36 @@ pub(crate) fn mismatch(
             failures.join("\n")
         )
     })
+}
+
+/// Whether a field's value, or its absence, satisfies `expect`.
+fn accepts(expect: &Expect, got: Option<&[u8]>) -> bool {
+    match (expect, got) {
+        (Expect::Matching(Matcher::Absent), got) => got.is_none(),
+        (_, None) => false,
+        (Expect::Equals(value), Some(got)) => got == value.as_bytes(),
+        (Expect::Matching(Matcher::OneOf(values)), Some(got)) => {
+            values.iter().any(|value| got == value.as_bytes())
+        }
+        (Expect::Matching(Matcher::Regex(regex)), Some(got)) => {
+            std::str::from_utf8(got).is_ok_and(|got| regex.is_match(got))
+        }
+        (Expect::Matching(Matcher::Present), Some(_)) => true,
+    }
+}
+
+/// What `expect` asks for, values shown through `show`.
+fn wanted(expect: &Expect, show: impl Fn(&[u8]) -> String) -> String {
+    match expect {
+        Expect::Equals(value) => show(value.as_bytes()),
+        Expect::Matching(Matcher::OneOf(values)) => {
+            let values: Vec<String> = values.iter().map(|value| show(value.as_bytes())).collect();
+            format!("one of {}", values.join(", "))
+        }
+        Expect::Matching(Matcher::Regex(regex)) => format!("to match /{regex}/"),
+        Expect::Matching(Matcher::Present) => "present".to_owned(),
+        Expect::Matching(Matcher::Absent) => "absent".to_owned(),
+    }
 }
 
 /// A value with its enum description when it has one: `1 (BUY)`.

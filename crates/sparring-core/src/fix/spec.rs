@@ -86,50 +86,49 @@ pub(crate) struct Misuse {
 impl FixSpec {
     /// The message as `send` writes it; matchers have no place there.
     pub(crate) fn for_send(&self) -> Result<Outgoing, Vec<Misuse>> {
-        let mut misuses = Vec::new();
-        let mut fields = Vec::with_capacity(self.fields.len());
-        for field in &self.fields {
-            match &field.rule {
-                Rule::Value(text) => fields.push((field.tag, Value::Text(text.clone()))),
-                Rule::Template(parts) => fields.push((field.tag, Value::Template(parts.clone()))),
-                Rule::Matcher(_) => misuses.push(Misuse {
-                    at: field.at,
-                    reason: "matchers work in recv only",
-                }),
-            }
-        }
-        if misuses.is_empty() {
-            Ok(Outgoing {
-                msg_type: self.msg_type.clone(),
-                fields,
-            })
-        } else {
-            Err(misuses)
-        }
+        let fields = self.convert(|rule| match rule {
+            Rule::Value(text) => Ok(Value::Text(text.clone())),
+            Rule::Template(parts) => Ok(Value::Template(parts.clone())),
+            Rule::Matcher(_) => Err("matchers work in recv only"),
+        })?;
+        Ok(Outgoing {
+            msg_type: self.msg_type.clone(),
+            fields,
+        })
     }
 
     /// The message as `recv` expects it; templates have no place there.
     pub(crate) fn for_recv(&self) -> Result<Expected, Vec<Misuse>> {
-        let mut misuses = Vec::new();
+        let fields = self.convert(|rule| match rule {
+            Rule::Value(text) => Ok(Expect::Equals(text.clone())),
+            Rule::Matcher(matcher) => Ok(Expect::Matching(matcher.clone())),
+            Rule::Template(_) => Err("templates like '{{order.ClOrdID}}' work in send only"),
+        })?;
+        Ok(Expected {
+            name: self.name.clone(),
+            msg_type: self.msg_type.clone(),
+            fields,
+        })
+    }
+
+    /// Every field's rule run through `to_form`, or every field it refuses.
+    fn convert<T>(
+        &self,
+        to_form: impl Fn(&Rule) -> Result<T, &'static str>,
+    ) -> Result<Vec<(u32, T)>, Vec<Misuse>> {
         let mut fields = Vec::with_capacity(self.fields.len());
+        let mut misuses = Vec::new();
         for field in &self.fields {
-            match &field.rule {
-                Rule::Value(text) => fields.push((field.tag, Expect::Equals(text.clone()))),
-                Rule::Matcher(matcher) => {
-                    fields.push((field.tag, Expect::Matching(matcher.clone())));
-                }
-                Rule::Template(_) => misuses.push(Misuse {
+            match to_form(&field.rule) {
+                Ok(value) => fields.push((field.tag, value)),
+                Err(reason) => misuses.push(Misuse {
                     at: field.at,
-                    reason: "templates like '{{order.ClOrdID}}' work in send only",
+                    reason,
                 }),
             }
         }
         if misuses.is_empty() {
-            Ok(Expected {
-                name: self.name.clone(),
-                msg_type: self.msg_type.clone(),
-                fields,
-            })
+            Ok(fields)
         } else {
             Err(misuses)
         }

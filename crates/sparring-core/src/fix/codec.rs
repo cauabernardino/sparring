@@ -44,14 +44,14 @@ pub(crate) struct FixField {
 }
 
 impl FixMessage {
-    #[cfg(test)]
-    pub(crate) fn from_fields<V: AsRef<[u8]>>(fields: impl IntoIterator<Item = (u32, V)>) -> Self {
+    /// A message with `fields` in this order, none of them in a group.
+    pub(crate) fn from_fields<V: Into<Bytes>>(fields: impl IntoIterator<Item = (u32, V)>) -> Self {
         FixMessage {
             fields: fields
                 .into_iter()
                 .map(|(tag, value)| FixField {
                     tag,
-                    value: Bytes::copy_from_slice(value.as_ref()),
+                    value: value.into(),
                     in_group: false,
                 })
                 .collect(),
@@ -214,6 +214,21 @@ impl Codec for FixCodec {
 /// The length of the first frame in `buffer` once all of it has arrived,
 /// after checking `BodyLength` and `CheckSum`.
 fn frame_length(buffer: &[u8]) -> Result<Option<usize>, Garbled> {
+    let Some((body_start, body_length)) = body_bounds(buffer)? else {
+        return Ok(None);
+    };
+    let trailer_start = body_start + body_length;
+    let length = trailer_start + TRAILER_LENGTH;
+    if buffer.len() < length {
+        return Ok(None);
+    }
+    check_trailer(&buffer[..length], trailer_start, body_length)?;
+    Ok(Some(length))
+}
+
+/// Where the body starts and how long it is, read from `8=…|9=…|`; `None`
+/// while those two fields are still arriving.
+fn body_bounds(buffer: &[u8]) -> Result<Option<(usize, usize)>, Garbled> {
     let start = &buffer[..buffer.len().min(2)];
     if !b"8=".starts_with(start) {
         return Err(Garbled::new(format!(
@@ -221,7 +236,6 @@ fn frame_length(buffer: &[u8]) -> Result<Option<usize>, Garbled> {
             lossy(start)
         )));
     }
-
     let Some(begin_end) = field_end(buffer, 0, "BeginString (8)")? else {
         return Ok(None);
     };
@@ -229,10 +243,15 @@ fn frame_length(buffer: &[u8]) -> Result<Option<usize>, Garbled> {
     let Some(length_end) = field_end(buffer, length_start, "BodyLength (9)")? else {
         return Ok(None);
     };
-    let length_field = &buffer[length_start..length_end];
-    let (tag, value) = match find(length_field, b'=', 0) {
-        Some(eq) => (&length_field[..eq], &length_field[eq + 1..]),
-        None => (length_field, &b""[..]),
+    let length = body_length(&buffer[length_start..length_end])?;
+    Ok(Some((length_end + 1, length)))
+}
+
+/// The value of the second field, which must be a `BodyLength` within limits.
+fn body_length(field: &[u8]) -> Result<usize, Garbled> {
+    let (tag, value) = match find(field, b'=', 0) {
+        Some(eq) => (&field[..eq], &field[eq + 1..]),
+        None => (field, &b""[..]),
     };
     if tag != b"9" {
         return Err(Garbled::new(format!(
@@ -240,34 +259,34 @@ fn frame_length(buffer: &[u8]) -> Result<Option<usize>, Garbled> {
             lossy(tag)
         )));
     }
-    let body_length: usize = parse_number(value)
+    let length: usize = parse_number(value)
         .ok_or_else(|| Garbled::new(format!("BodyLength '{}' is not a number", lossy(value))))?;
-    if body_length > MAX_BODY_LENGTH {
+    if length > MAX_BODY_LENGTH {
         return Err(Garbled::new(format!(
-            "BodyLength {body_length} is above the {MAX_BODY_LENGTH}-byte limit"
+            "BodyLength {length} is above the {MAX_BODY_LENGTH}-byte limit"
         )));
     }
+    Ok(length)
+}
 
-    let trailer_start = length_end + 1 + body_length;
-    let length = trailer_start + TRAILER_LENGTH;
-    if buffer.len() < length {
-        return Ok(None);
-    }
-    let trailer = &buffer[trailer_start..length];
-    if !trailer.starts_with(b"10=") || trailer[TRAILER_LENGTH - 1] != SOH {
+/// Checks that `frame` ends in a `10=nnn|` trailer where `BodyLength` says,
+/// carrying the right sum.
+fn check_trailer(frame: &[u8], trailer_start: usize, body_length: usize) -> Result<(), Garbled> {
+    let trailer = &frame[trailer_start..];
+    if !trailer.starts_with(b"10=") || trailer.last() != Some(&SOH) {
         return Err(Garbled::new(format!(
             "BodyLength {body_length} does not end where CheckSum (10) starts"
         )));
     }
     let given = &trailer[3..TRAILER_LENGTH - 1];
-    let computed = checksum(&buffer[..trailer_start]);
+    let computed = checksum(&frame[..trailer_start]);
     if parse_number::<u8>(given) != Some(computed) {
         return Err(Garbled::new(format!(
             "CheckSum {}, computed {computed:03}",
             lossy(given)
         )));
     }
-    Ok(Some(length))
+    Ok(())
 }
 
 /// Where the field starting at `start` ends (its SOH), `None` while it is
