@@ -45,12 +45,12 @@ cancels (127.0.0.1:54012)
 
 When you press Ctrl-C, sparring stops the run. It still prints the report and writes the `--report` file.
 
-To install the CLI, use `cargo install sparring`. To run it from a checkout, use `cargo run -p sparring -- run …`. FIX support comes in version 0.1.0. Until that release, build sparring from `main`.
+To install the CLI, use `cargo install sparring`. To run it from a checkout, use `cargo run -p sparring -- run …`.
 
 ## Python
 
 ```console
-pip install sparring       # Python 3.12 or newer; FIX needs 0.1.0
+pip install sparring       # Python 3.12 or newer
 ```
 
 ```python
