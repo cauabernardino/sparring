@@ -5,7 +5,7 @@ Set `protocol` to `fix42`, `fix44` or `fix50sp2` and sparring speaks FIX tag=val
 - It reads and writes messages by field name.
 - It decodes the messages from the client and checks only the fields that you list.
 - It can copy values from a client message into its replies.
-- It runs a **session** below the actions. The session writes the headers and answers Logon, Logout, Heartbeat and TestRequest.
+- It runs a **session** below the actions. The session writes the headers, answers Logon, Logout, Heartbeat and TestRequest, and sends heartbeats on a timer.
 
 ```yaml
 protocol: fix44
@@ -173,7 +173,7 @@ If a check fails, the current action fails, also when it is a `pause`. Example: 
 
 ### Heartbeats and silent clients
 
-After its Logon reply, the session watches the time, as a real venue does. It uses the `HeartBtInt` from the Logon of the client:
+After sparring sends its Logon, the session watches the time, as a real venue does. It uses the `HeartBtInt` from the Logon of the client, in whole seconds:
 
 | When | The session |
 |---|---|
@@ -181,15 +181,42 @@ After its Logon reply, the session watches the time, as a real venue does. It us
 | the client sent nothing for 1.2 × `HeartBtInt` | sends a TestRequest with `TestReqID=TEST-1` (then `TEST-2`, …) |
 | the client sent nothing for 2.4 × `HeartBtInt` | fails the current action, sends a Logout with `Text=heartbeat timeout`, and closes the connection |
 
-Each message counts, not only heartbeats. The failure reads: `client sent nothing for 2400ms; no answer to TestRequest TEST-1`. These are the same factors as in QuickFIX ([`SessionState.h`](https://github.com/quickfix/quickfix/blob/master/src/C%2B%2B/SessionState.h)).
+Each message counts, not only heartbeats: a message from the client resets the two client timers, and a message from sparring resets the Heartbeat timer. The failure reads: `client sent nothing for 2400ms; no answer to TestRequest TEST-1`. These are the same factors as in QuickFIX ([`SessionState.h`](https://github.com/quickfix/quickfix/blob/master/src/C%2B%2B/SessionState.h)).
 
-The timers stop after a Logout, from the client or from sparring. While a TestRequest waits for an answer, the session sends no Heartbeat, as in QuickFIX. `HeartBtInt=0` or `heartbeat: off` ([Session settings](#session-settings)) turns them off.
+More rules:
 
-With `HeartBtInt=30`, a short test does not see these messages. To test them, log on with a small value, such as `HeartBtInt=1`.
+- The timers run only while an action waits for the client: during a `recv`, a `pause` or an `expect_close` ([Who gets these messages](#who-gets-these-messages)). After the last action, no timer fires.
+- The timers stop after a Logout, from the client or from sparring.
+- While a TestRequest waits for an answer, the session sends no Heartbeat, as in QuickFIX.
+- `HeartBtInt=0`, a `HeartBtInt` that is not a whole number, or `heartbeat: off` ([Session settings](#session-settings)) turns the timers off.
+
+With `HeartBtInt=30`, a short test does not see these messages. To test them, make the client log on with a small value, such as `HeartBtInt=1`, and give the scenario an idle wait:
+
+```yaml
+actions:
+  - recv: { Logon: { HeartBtInt: 1 } }
+  - pause: 5s        # sparring sends Heartbeats and TestRequests; a silent client fails here
+  - recv: Logout
+  - expect_close
+```
+
+#### Turn the timers off
+
+Heartbeats are on by default. To turn them off, set `heartbeat: off`:
+
+```yaml
+protocol: fix44
+session:
+  heartbeat: off
+```
+
+Then sparring sends no Heartbeat or TestRequest, and a silent client does not fail. The session still answers and checks all messages. Turn the timers off when the test is not about heartbeats and the client stays idle for a long time. For example, a client that logs on with a small `HeartBtInt` but does not send heartbeats in the test.
+
+To script the heartbeats yourself, turn off the full session ([Turn off the session](#turn-off-the-session)).
 
 ### Who gets these messages
 
-The session reads all the time while an action waits for the client: during a `recv`, a `pause` or an `expect_close`. A `send` takes almost no time. The session decides who gets each message when the message arrives. The decision depends on the next action that reads, a `recv` or an `expect_close`:
+The session reads continuously while an action waits for the client: during a `recv`, a `pause` or an `expect_close`. A `send` only writes, and takes almost no time. The session decides who gets each message when the message arrives. The decision depends on the next action that reads, a `recv` or an `expect_close`:
 
 - **That action is a `recv` for the same type** (for example, `- recv: Logout`). The action gets the message and checks it like all other messages. When the `recv` passes, the session sends its answer.
 - **Any other case.** The session takes the message and sends its answer immediately, if it has one. The actions do not see the message. For example, a Heartbeat that comes while a `recv` waits for an order does not cause a failure.
