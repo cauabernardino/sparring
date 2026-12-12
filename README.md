@@ -1,4 +1,4 @@
-# sparring
+# sparring 🥊
 
 A sparring partner for network clients. You describe a protocol session in YAML. sparring plays the other side, usually the exchange or the server, and checks what your client does. Use it from the command line in CI, or in your Python and Rust tests.
 
@@ -6,7 +6,7 @@ A sparring partner for network clients. You describe a protocol session in YAML.
 - **All TCP protocols** byte for byte, text or binary.
 - **Made for CI**: scenarios that always give the same result, exit codes, JUnit reports and clear failures.
 
-> Alpha. The released 0.0.x versions speak raw protocols only. FIX is on `main` and comes in 0.1.0.
+> Alpha: the API can change before 1.0. FIX support starts in 0.1.0. The 0.0.x versions speak raw protocols only.
 
 ## A scenario
 

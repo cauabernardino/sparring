@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "sparring"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "sparring-core",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "sparring-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "regex",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "sparring-py"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pyo3",
  "pyo3-async-runtimes",

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ authors = ["Cauã Bernardino"]
 keywords = ["mock", "testing", "protocol", "fix", "sbe"]
 
 [workspace.dependencies]
-sparring-core = { path = "crates/sparring-core", version = "0.0.1" }
+sparring-core = { path = "crates/sparring-core", version = "0.1.0" }
 tokio = "1.54"
 tracing = "0.1.44"
 
