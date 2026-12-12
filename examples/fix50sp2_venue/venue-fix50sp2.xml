@@ -1,0 +1,85 @@
+<!--
+  A venue's FIX 5.0 SP2 application dictionary, trimmed to what the example
+  uses, in QuickFIX's XML format. Venues publish files like this with their own
+  fields; here SelfTradePrevention (5001) and VenueOrderTag (5002).
+  The FIXT 1.1 session layer (header, trailer, Logon, Heartbeat, ...) stays
+  sparring's built-in one.
+-->
+<fix type='FIX' major='5' minor='0' servicepack='2'>
+ <header/>
+ <trailer/>
+ <messages>
+  <message name='NewOrderSingle' msgtype='D' msgcat='app'>
+   <field name='ClOrdID' required='Y'/>
+   <field name='Account' required='N'/>
+   <field name='Symbol' required='Y'/>
+   <field name='Side' required='Y'/>
+   <field name='TransactTime' required='Y'/>
+   <field name='OrderQty' required='Y'/>
+   <field name='OrdType' required='Y'/>
+   <field name='Price' required='N'/>
+   <field name='SelfTradePrevention' required='N'/>
+   <field name='VenueOrderTag' required='N'/>
+  </message>
+  <message name='ExecutionReport' msgtype='8' msgcat='app'>
+   <field name='OrderID' required='Y'/>
+   <field name='ExecID' required='Y'/>
+   <field name='ExecType' required='Y'/>
+   <field name='OrdStatus' required='Y'/>
+   <field name='ClOrdID' required='N'/>
+   <field name='Symbol' required='N'/>
+   <field name='Side' required='Y'/>
+   <field name='OrderQty' required='N'/>
+   <field name='LastQty' required='N'/>
+   <field name='LastPx' required='N'/>
+   <field name='LeavesQty' required='Y'/>
+   <field name='CumQty' required='Y'/>
+   <field name='AvgPx' required='N'/>
+   <field name='VenueOrderTag' required='N'/>
+  </message>
+ </messages>
+ <components/>
+ <fields>
+  <field number='1' name='Account' type='STRING'/>
+  <field number='6' name='AvgPx' type='PRICE'/>
+  <field number='11' name='ClOrdID' type='STRING'/>
+  <field number='14' name='CumQty' type='QTY'/>
+  <field number='17' name='ExecID' type='STRING'/>
+  <field number='31' name='LastPx' type='PRICE'/>
+  <field number='32' name='LastQty' type='QTY'/>
+  <field number='37' name='OrderID' type='STRING'/>
+  <field number='38' name='OrderQty' type='QTY'/>
+  <field number='39' name='OrdStatus' type='CHAR'>
+   <value enum='0' description='NEW'/>
+   <value enum='1' description='PARTIALLY_FILLED'/>
+   <value enum='2' description='FILLED'/>
+   <value enum='4' description='CANCELED'/>
+   <value enum='8' description='REJECTED'/>
+  </field>
+  <field number='40' name='OrdType' type='CHAR'>
+   <value enum='1' description='MARKET'/>
+   <value enum='2' description='LIMIT'/>
+  </field>
+  <field number='44' name='Price' type='PRICE'/>
+  <field number='54' name='Side' type='CHAR'>
+   <value enum='1' description='BUY'/>
+   <value enum='2' description='SELL'/>
+  </field>
+  <field number='55' name='Symbol' type='STRING'/>
+  <field number='60' name='TransactTime' type='UTCTIMESTAMP'/>
+  <field number='150' name='ExecType' type='CHAR'>
+   <value enum='0' description='NEW'/>
+   <value enum='4' description='CANCELED'/>
+   <value enum='8' description='REJECTED'/>
+   <value enum='F' description='TRADE'/>
+  </field>
+  <field number='151' name='LeavesQty' type='QTY'/>
+  <field number='5001' name='SelfTradePrevention' type='CHAR'>
+   <value enum='N' description='NONE'/>
+   <value enum='T' description='CANCEL_TAKER'/>
+   <value enum='M' description='CANCEL_MAKER'/>
+   <value enum='B' description='CANCEL_BOTH'/>
+  </field>
+  <field number='5002' name='VenueOrderTag' type='STRING'/>
+ </fields>
+</fix>

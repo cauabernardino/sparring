@@ -1,0 +1,58 @@
+# The session layer scripted by hand: with `session: none` sparring stamps and
+# answers nothing, so logon, heartbeats, the test request and logout are all
+# actions, header fields included. Useful to test exactly how a client handles
+# its session: its heartbeat interval, its answer to a TestRequest, its logout.
+#
+#   examples/run_example fix44_scripted_session
+name: fix44_scripted_session
+protocol: fix44
+session: none
+
+messages:
+  logon_reply:
+    Logon:
+      SenderCompID: EXCH
+      TargetCompID: CLIENT
+      MsgSeqNum: 1
+      SendingTime: "{{logon.SendingTime}}"   # a real venue would stamp its own clock
+      EncryptMethod: None
+      HeartBtInt: "{{logon.HeartBtInt}}"
+
+  test_request:
+    TestRequest:
+      SenderCompID: EXCH
+      TargetCompID: CLIENT
+      MsgSeqNum: 2
+      SendingTime: "{{logon.SendingTime}}"
+      TestReqID: PING-1
+
+  logout:
+    Logout:
+      SenderCompID: EXCH
+      TargetCompID: CLIENT
+      MsgSeqNum: 3
+      SendingTime: "{{logon.SendingTime}}"
+      Text: end of day
+
+actions:
+  - recv:
+      Logon:
+        SenderCompID: CLIENT
+        TargetCompID: EXCH
+        MsgSeqNum: 1
+        HeartBtInt: 1
+    as: logon
+  - send: logon_reply
+  - recv:                       # idle for HeartBtInt seconds, the client must heartbeat
+      Heartbeat:
+        MsgSeqNum: 2
+        TestReqID: { absent }
+    timeout: 2s
+  - send: test_request
+  - recv:
+      Heartbeat:
+        TestReqID: PING-1       # the answer to a TestRequest echoes its id
+    timeout: 1s
+  - send: logout
+  - recv: { Logout: { MsgSeqNum: 4 } }
+  - expect_close

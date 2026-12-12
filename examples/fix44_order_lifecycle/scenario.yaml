@@ -1,0 +1,78 @@
+# An order's life on a FIX 4.4 venue: accepted, partly filled, then cancelled
+# at the client's request. Values flow from the client's messages into the
+# venue's replies through captures (`as:`) and templates (`{{order.ClOrdID}}`).
+#
+#   examples/run_example fix44_order_lifecycle
+name: fix44_order_lifecycle
+protocol: fix44
+
+messages:
+  accepted:
+    ExecutionReport:
+      OrderID: "EX-{{order.ClOrdID}}"
+      ExecID: "{{order.ClOrdID}}-1"
+      ExecType: New
+      OrdStatus: New
+      ClOrdID: "{{order.ClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      OrderQty: "{{order.OrderQty}}"
+      Price: "{{order.Price}}"
+      LeavesQty: "{{order.OrderQty}}"
+      CumQty: 0
+      AvgPx: 0
+
+  partly_filled:
+    ExecutionReport:
+      OrderID: "EX-{{order.ClOrdID}}"
+      ExecID: "{{order.ClOrdID}}-2"
+      ExecType: Trade
+      OrdStatus: PartiallyFilled
+      ClOrdID: "{{order.ClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      OrderQty: "{{order.OrderQty}}"
+      LastQty: 40
+      LastPx: "{{order.Price}}"
+      LeavesQty: 60
+      CumQty: 40
+      AvgPx: "{{order.Price}}"
+
+  cancelled:
+    ExecutionReport:
+      OrderID: "EX-{{order.ClOrdID}}"
+      ExecID: "{{order.ClOrdID}}-3"
+      ExecType: Canceled
+      OrdStatus: Canceled
+      ClOrdID: "{{cancel.ClOrdID}}"
+      OrigClOrdID: "{{cancel.OrigClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      OrderQty: "{{order.OrderQty}}"
+      LeavesQty: 0
+      CumQty: 40
+      AvgPx: "{{order.Price}}"
+
+actions:
+  - recv: { Logon: { HeartBtInt: 30 } }
+  - recv:
+      NewOrderSingle:
+        ClOrdID: { regex: "^ORD-\\d+$" }
+        Side: { one_of: [Buy, Sell] }
+        OrdType: Limit
+        Price: { regex: "^\\d+(\\.\\d+)?$" }
+        OrderQty: 100
+        TimeInForce: GoodTillCancel
+    as: order
+  - send: accepted
+  - pause: 200ms
+  - send: partly_filled
+  - recv:
+      OrderCancelRequest:
+        ClOrdID: { regex: "^CXL-\\d+$" }
+        OrigClOrdID: { present }
+        Side: { present }
+    as: cancel
+  - send: cancelled
+  - recv: Logout
+  - expect_close

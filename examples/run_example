@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Runs one example: sparring plays examples/NAME/scenario.yaml and
+# examples/NAME/client.py plays the client. Extra arguments go to the client.
+#
+#   examples/run_example raw
+#   examples/run_example multi -n 4 --wrong 2
+#
+# Needs cargo and Python 3.12+. PORT sets the port (default 6020), PYTHON the
+# interpreter (default python3). Exits non-zero when sparring or the client
+# failed, with sparring's exit code when it has one.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(dirname "$here")"
+port="${PORT:-6020}"
+python="${PYTHON:-python3}"
+
+usage() {
+    echo "usage: examples/run_example NAME [client arguments...]" >&2
+    echo "examples:" >&2
+    for dir in "$here"/*/; do
+        [ -f "$dir/scenario.yaml" ] && echo "  $(basename "$dir")" >&2
+    done
+    exit 2
+}
+
+[ $# -ge 1 ] || usage
+name="$1"
+shift
+[ -f "$here/$name/scenario.yaml" ] && [ -f "$here/$name/client.py" ] || usage
+
+cargo build -q -p sparring --manifest-path "$root/Cargo.toml"
+
+log="$(mktemp)"
+sparring=""
+cleanup() {
+    [ -n "$sparring" ] && kill "$sparring" 2>/dev/null || true
+    rm -f "$log"
+}
+trap cleanup EXIT
+
+"$root/target/debug/sparring" run "$here/$name/scenario.yaml" \
+    --port "$name=$port" --timeout 30s -v >"$log" 2>&1 &
+sparring=$!
+
+# Wait for the listener without connecting to it: a probe would count as
+# one of the scenario's clients.
+until grep -q "listening on" "$log"; do
+    if ! kill -0 "$sparring" 2>/dev/null; then
+        cat "$log"
+        exit 2
+    fi
+    sleep 0.1
+done
+
+echo "--- client"
+client=0
+"$python" "$here/$name/client.py" --port "$port" "$@" || client=$?
+
+# A client that failed may never finish the scenario: stop the run rather
+# than wait for its timeout. sparring still prints its report.
+if [ "$client" -ne 0 ]; then
+    kill -TERM "$sparring" 2>/dev/null || true
+fi
+status=0
+wait "$sparring" || status=$?
+sparring=""
+echo "--- sparring"
+cat "$log"
+# Non-zero when either side failed; sparring's code wins.
+if [ "$status" -eq 0 ]; then
+    status="$client"
+fi
+exit "$status"

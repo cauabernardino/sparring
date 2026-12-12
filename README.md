@@ -1,110 +1,122 @@
 # sparring
 
-A sparring partner for network clients: describe a protocol session in YAML, let sparring play the server, and check how your client behaves, from the command line in CI or from your Rust and Python tests.
+A sparring partner for network clients. You describe a protocol session in YAML. sparring plays the other side, usually the exchange or the server, and checks what your client does. Use it from the command line in CI, or in your Python and Rust tests.
 
-> Alpha. Released 0.0.x speaks raw byte protocols; FIX (below) is on `main` and ships with 0.1.0.
+- **FIX 4.2, 4.4 and 5.0 SP2** by field name. Matchers check the fields, captures copy values from the client, and a built-in session does headers, sequence numbers, logon and heartbeats.
+- **All TCP protocols** byte for byte, text or binary.
+- **Made for CI**: scenarios that always give the same result, exit codes, JUnit reports and clear failures.
+
+> Alpha. The released 0.0.x versions speak raw protocols only. FIX is on `main` and comes in 0.1.0.
 
 ## A scenario
 
 ```yaml
-# ping.yaml
-protocol: raw
-messages:
-  ping: "PING\n"
-  pong: "PONG\n"
-actions:
-  - recv: ping          # sparring expects these bytes from the client
-  - send: pong          # sparring sends these
-  - expect_close        # the client must disconnect
-```
-
-Actions are always seen from sparring's side: `send`, `recv` (with an optional `timeout: 2s`), `pause: 500ms`, `close` and `expect_close`. A scenario can expect several identical clients with `connections: 3`. Messages are written one character per byte, so `"\x80"` is the byte 0x80.
-
-## FIX
-
-With `protocol: fix42`, `fix44` or `fix50sp2`, messages are written by field name. sparring decodes what the client sends, checks only the fields you list, and a built-in session stamps headers (`MsgSeqNum`, `SendingTime`, CompIDs, `BodyLength`, `CheckSum`) and answers Logon, Logout, Heartbeat and TestRequest.
-
-```yaml
+# orders.yaml: sparring plays a FIX 4.4 venue
 protocol: fix44
+
 messages:
   ack:
     ExecutionReport:
+      OrderID: "EX-{{order.ClOrdID}}"
+      ExecID: "EX-{{order.ClOrdID}}-1"
       ExecType: New
       OrdStatus: New
-      ClOrdID: "{{order.ClOrdID}}"        # copied from the captured order
+      ClOrdID: "{{order.ClOrdID}}"      # copied from the client's order
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
       LeavesQty: "{{order.OrderQty}}"
+      CumQty: 0
+      AvgPx: 0
+
 actions:
-  - recv: { Logon: { HeartBtInt: 30 } }   # the session sends the Logon reply
+  - recv: { Logon: { HeartBtInt: 30 } } # the session answers the logon
   - recv:
       NewOrderSingle:
         ClOrdID: { regex: "^ORD-\\d+$" }
-        Side: { one_of: [Buy, Sell] }      # enum names or raw values ("1")
-        Account: { present }               # also: { absent }
+        Side: { one_of: [Buy, Sell] }
+        OrderQty: 100
     as: order
   - send: ack
   - recv: Logout
-  - expect_close
+  - expect_close                        # the client must hang up
 ```
 
-- Fields are dictionary names or tag numbers (`"5001": x` for venue-specific tags). Unlisted fields are ignored on `recv`.
-- `dictionary: venue.xml` loads a QuickFIX-format dictionary with a venue's custom fields. The built-in ones are QuickFIX's [FIX 4.2, 4.4, 5.0 SP2 and FIXT 1.1 dictionaries](https://github.com/quickfix/quickfix/tree/master/spec), used under the [QuickFIX Software License](crates/sparring-core/dictionaries/LICENSE-QUICKFIX).
-- `session: none` turns the session off, to script logon, heartbeats and broken headers by hand. A message written as a string is sent byte for byte, for testing how clients handle garbled input.
-- Not yet (0.2.0): repeating groups in scenarios, sparring's own heartbeats, resend requests and sequence resets.
+Actions describe what sparring does: `send`, `recv`, `pause`, `close`, `expect_close`. When the client does something different, the report tells you exactly what:
 
-Why these versions: FIX 4.4 is what [Kraken](https://docs.kraken.com/exchange/api-reference/unified-fix/header-trailer), [Deribit](https://docs.deribit.com/fix-api/production/overview) and [Binance](https://developers.binance.com/docs/binance-spot-api-docs/fix-api) speak; 4.2 is still common, e.g. [Cboe's US equities session](https://cdn.cboe.com/resources/techspec/technical-specifications-cboe-titanium-u-s-equities-fix-specification.md); 5.0 SP2 over FIXT 1.1 is used by [Coinbase Exchange](https://docs.cdp.coinbase.com/exchange/fix-api/connectivity.md). See the [FIX Trading Community](https://www.fixtrading.org/?p=12444) for the standards themselves.
+```text
+NewOrderSingle (D) did not match:
+  Side (54): expected one of 1 (BUY), 2 (SELL); got 5 (SELL_SHORT)
+  received: 8=FIX.4.4|9=142|35=D|49=CLIENT|56=EXCH|34=2|…|10=201|
+```
 
-## Command line
+## Run it
+
+**Command line**
 
 ```console
-$ sparring run ping.yaml --port ping=6020 --report junit.xml
-ping listening on 127.0.0.1:6020
-PASSED: run finished after 0.012s
-ping (127.0.0.1:6020)
-  connection 1: 2/2 assertions passed
+$ sparring run orders.yaml --port orders=6020 --report junit.xml
+orders listening on 127.0.0.1:6020
+PASSED: run finished after 0.171s
+orders (127.0.0.1:6020)
+  connection 1: 4/4 assertions passed
 ```
 
-Each scenario listens on its own port (a free one unless `--port NAME=PORT` is given). The run ends by itself once every expected client has played its scenario, or after `--timeout` (default `60s`). `-v` also prints the FIX session traffic. Exit codes: `0` passed, `1` failed, `2` bad input.
+The run ends by itself when each expected client has played the scenario, or after `--timeout` (default `60s`). Exit codes: `0` passed, `1` failed, `2` bad input.
 
-## Python
+**Python** (`pip install sparring`)
 
 ```python
 import sparring
 
-def test_ping(client):
+def test_orders(gateway):
     run = sparring.Run(timeout="10s")
-    run.scenario("ping.yaml")
-    with run:                      # or: async with run:
-        client.connect(*run.address("ping"))
-        client.ping()
-    run.report.assert_passed()     # AssertionError with a readable diff
+    run.scenario("orders.yaml")
+    with run:                                   # or: async with run:
+        gateway.connect(*run.address("orders"))
+        gateway.place_order()
+    run.report.assert_passed()                  # AssertionError that lists each failure
 ```
 
-## Rust
+**Rust** (`sparring-core`)
 
 ```rust
-let run = sparring_core::Run::builder().scenario("ping.yaml")?.start().await?;
-let addr = run.address("ping").unwrap();
-// … drive the client …
+let run = sparring_core::Run::builder().scenario("orders.yaml")?.start().await?;
+let address = run.address("orders").ok_or("no orders scenario")?;
+// … drive the client under test …
 let report = run.finished().await;
 assert!(report.passed(), "{report}");
 ```
 
-More in [`examples/`](examples).
+## Examples
 
-## Layout
+[`examples/`](examples) has one folder for each example, with a scenario and a client that plays it. `examples/run_example NAME` runs the two:
+
+| Example | Shows |
+|---|---|
+| [`raw`](examples/raw/scenario.yaml) | a binary protocol: escapes, timeouts, pauses, heartbeats; sparring speaks first |
+| [`multi`](examples/multi/scenario.yaml) | three Redis-style clients at once, and what happens to a fourth |
+| [`fix44_new_order`](examples/fix44_new_order/scenario.yaml) | the FIX basics: logon, an order, its acknowledgement |
+| [`fix44_order_lifecycle`](examples/fix44_order_lifecycle/scenario.yaml) | an order accepted, partly filled and cancelled |
+| [`fix44_bad_counterparty`](examples/fix44_bad_counterparty/scenario.yaml) | rejects, a broken frame, a reused sequence number |
+| [`fix50sp2_venue`](examples/fix50sp2_venue/scenario.yaml) | FIX 5.0 SP2 with a venue's own dictionary and fields |
+| [`fix44_scripted_session`](examples/fix44_scripted_session/scenario.yaml) | the session scripted by hand: heartbeats, test request, logout |
+| [`pytest/test_orders.py`](examples/pytest/test_orders.py) | sparring inside pytest |
+| [`new_order.rs`](crates/sparring-core/examples/new_order.rs) | sparring inside a Rust program |
+
+## Documentation
+
+[`docs/`](docs) has pages about [scenarios](docs/scenarios.md), [FIX](docs/fix.md), [running](docs/running.md) from the CLI, Python and Rust, and [reports](docs/reports.md). [`GLOSSARY.md`](GLOSSARY.md) defines the words, and [`docs/adr/`](docs/adr) records the design decisions.
+
+## Packages
 
 | Path | Published as |
 |---|---|
-| `crates/sparring-core` | crates.io `sparring-core`: the engine, for embedding in Rust tests |
 | `crates/sparring` | crates.io `sparring`: the CLI (`cargo install sparring`) |
-| `crates/sparring-py` | PyPI `sparring`: Python bindings, built with uv + maturin |
+| `crates/sparring-core` | crates.io `sparring-core`: the engine, for Rust tests |
+| `crates/sparring-py` | PyPI `sparring`: the Python package |
 
-Vocabulary is in [`GLOSSARY.md`](GLOSSARY.md), design decisions in [`docs/adr/`](docs/adr).
-
-## Development
-
-See [`DEVELOPMENT.md`](DEVELOPMENT.md): prerequisites, running the CLI and the Python package locally, tests and the workflow.
+To work on sparring itself, read [`DEVELOPMENT.md`](DEVELOPMENT.md).
 
 ## License
 
-Licensed under [Apache-2.0](https://github.com/cauabernardino/sparring/blob/main/LICENSE).
+[Apache-2.0](LICENSE). The built-in FIX dictionaries come from [QuickFIX](https://github.com/quickfix/quickfix) under the QuickFIX Software License; see [`NOTICE`](NOTICE).

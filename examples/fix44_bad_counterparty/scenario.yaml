@@ -1,0 +1,43 @@
+# A venue that misbehaves, to test the client's error handling: it rejects an
+# order, sends a frame with a broken CheckSum, then reuses a sequence number.
+# A sound client shows the reject, ignores the broken frame and logs out on the
+# stale sequence number.
+#
+#   examples/run_example fix44_bad_counterparty
+name: fix44_bad_counterparty
+protocol: fix44
+
+messages:
+  unknown_symbol:
+    ExecutionReport:
+      OrderID: NONE
+      ExecID: "REJ-{{order.ClOrdID}}"
+      ExecType: Rejected
+      OrdStatus: Rejected
+      OrdRejReason: UnknownSymbol
+      Text: "unknown symbol {{order.Symbol}}"
+      ClOrdID: "{{order.ClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      LeavesQty: 0
+      CumQty: 0
+      AvgPx: 0
+
+  # A string message is sent byte for byte: nothing is stamped or counted.
+  # BodyLength is right, CheckSum is not.
+  broken_checksum: "8=FIX.4.4\x019=5\x0135=0\x0110=000\x01"
+
+actions:
+  - recv: { Logon: { HeartBtInt: 30 } }
+  - recv:
+      NewOrderSingle:
+        Symbol: NOPE-USD
+    as: order
+  - send: unknown_symbol
+  - send: broken_checksum
+  # Header fields can be overridden: sequence number 1 was used by the Logon reply.
+  - send: { Heartbeat: { MsgSeqNum: 1 } }
+  - recv:
+      Logout:
+        Text: { regex: "(?i)seq" }      # the client says why it is leaving
+  - expect_close

@@ -1,7 +1,8 @@
 # A FIX 4.4 order entry: logon, one order acknowledged, logout.
 # sparring stamps headers, counts sequence numbers and answers Logon and Logout.
-#   sparring run examples/fix44_new_order.yaml --port fix44_new_order=6020
-#   python3 examples/client_fix44.py
+#
+#   examples/run_example fix44_new_order
+name: fix44_new_order
 protocol: fix44
 
 messages:

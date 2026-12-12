@@ -1,0 +1,118 @@
+# Running
+
+A **run** plays one or more scenarios at the same time:
+
+1. It validates each scenario.
+2. It opens one port for each scenario.
+3. It plays each scenario with the clients that connect to its port.
+
+The run ends by itself when one of these conditions occurs:
+
+| Outcome | When |
+|---|---|
+| **finished** | Each scenario had all its expected clients, and each client played all its actions |
+| **timed out** | The run timeout ended (default `60s`). The current action fails, and sparring skips the remaining actions |
+| **stopped** | Ctrl-C or SIGTERM in the CLI, or `stop()` from Python or Rust. sparring skips the current action and the remaining actions |
+
+You do not write a shutdown step ([ADR 0002](adr/0002-runs-end-on-their-own.md)).
+
+## Command line
+
+```console
+$ sparring run orders.yaml cancels.yaml --port orders=6020 --timeout 30s --report junit.xml
+orders listening on 127.0.0.1:6020
+cancels listening on 127.0.0.1:54012
+PASSED: run finished after 1.204s
+orders (127.0.0.1:6020)
+  connection 1: 4/4 assertions passed
+cancels (127.0.0.1:54012)
+  connection 1: 2/2 assertions passed
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--port NAME=PORT` | a free port | A fixed port for one scenario. You can use it more than once |
+| `--host IP` | `127.0.0.1` | The local address for all scenarios. It must be an IP address, not a host name |
+| `--timeout DURATION` | `60s` | The run timeout, for example `30s` or `2m` |
+| `--report FILE` | none | Writes a JUnit report |
+| `-v`, `-vv` | | `-v` logs each action and the FIX session traffic. `-vv` also logs each byte |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The run passed |
+| `1` | The run finished, timed out or stopped, and it did not pass |
+| `2` | Bad input: an invalid scenario, a bad flag, an unknown `--port` name, or a port that is in use |
+
+When you press Ctrl-C, sparring stops the run. It still prints the report and writes the `--report` file.
+
+To install the CLI, use `cargo install sparring`. To run it from a checkout, use `cargo run -p sparring -- run …`. FIX support comes in version 0.1.0. Until that release, build sparring from `main`.
+
+## Python
+
+```console
+pip install sparring       # Python 3.12 or newer; FIX needs 0.1.0
+```
+
+```python
+import sparring
+
+run = sparring.Run(timeout="30s")                    # host="127.0.0.1" by default
+run.scenario("scenarios/orders.yaml")                # a free port
+run.scenario("scenarios/cancels.yaml", port=9001)    # a fixed port
+run.scenario(sparring.Scenario.from_yaml(TEXT, name="ping"))
+
+with run:                                            # or: async with run:
+    gateway.connect(*run.address("orders"))          # ("127.0.0.1", 54012)
+    gateway.place_order()
+
+run.report.write_junit("junit.xml")
+run.report.assert_passed()                           # AssertionError that lists each failure
+```
+
+- **Start and wait.** When the `with` block starts, sparring validates each scenario and opens its port. When the block ends, sparring waits for the run to end. The wait releases the GIL, so other threads continue to run, and Ctrl-C continues to work.
+- **Stop early.** `run.stop()` stops the run. You can call it from any thread or coroutine. An exception in the block also stops the run, and the exception continues to the caller. The report is still available.
+- **Single use.** You can enter a `Run` one time only.
+- **Load scenarios.** `run.scenario(...)` loads the file immediately and returns the `Scenario`. If the file is not valid, it raises `ScenarioError`.
+- **Errors.** `sparring.SparringError` is the base class. `ScenarioError` has `.file`, `.line`, `.column` and `.errors` (all the problems). `StartError` is for problems with names and ports.
+- **Forks.** All runs in a process use one background runtime. The first run creates it. If the process forks after that, the child process cannot use sparring.
+
+[`examples/pytest/test_orders.py`](../examples/pytest/test_orders.py) shows sparring in pytest, sync and async. It also shows how to examine a failure.
+
+## Rust
+
+```toml
+[dev-dependencies]
+sparring-core = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust
+use sparring_core::Run;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn order_is_acknowledged() -> Result<(), Box<dyn std::error::Error>> {
+    let run = Run::builder()
+        .scenario("scenarios/orders.yaml")?               // a free port
+        .start()
+        .await?;
+    let address = run.address("orders").ok_or("no orders scenario")?;
+    // … drive the client under test against `address` …
+    let report = run.finished().await;
+    report.write_junit("target/junit.xml")?;
+    assert!(report.passed(), "{report}");
+    Ok(())
+}
+```
+
+- **Builder.** `.scenario(...)` takes a path or a `Scenario`. For an inline scenario, use `Scenario::from_yaml(text)?.named("ping")`. `Run::builder()` also has `.scenario_on(source, port)`, `.host(ip)` and `.timeout(duration)`.
+- **Start and wait.** `start()` opens each port and returns immediately. `finished()` waits for the end of the run and returns the `Report`.
+- **Stop early.** `run.stop_handle()` gives a handle that you can clone. Its `stop()` ends the run. If you drop a `Run` before `finished()` returns, the run stops.
+- **Runtime.** sparring runs on your tokio runtime. A client with blocking I/O blocks a current-thread `#[tokio::test]`. Use `flavor = "multi_thread"` or an async client.
+
+[`crates/sparring-core/examples/new_order.rs`](../crates/sparring-core/examples/new_order.rs) is a full program. Run it with `cargo run -p sparring-core --example new_order`.
+
+## Ports and clients
+
+- Each scenario listens on its own port. A client plays the scenario of the port that it connects to. So many scenarios can run at the same time.
+- sparring uses a free port unless you set one. The address is known when the run starts: the CLI prints it, and `run.address(name)` returns it.
+- Do not connect to a port to check that it is ready. That connection is a client of the scenario, and sparring counts it. Wait for the `listening on` line, or use the API.
