@@ -5,12 +5,25 @@
 //! action after `close`), points at its line and column, and all of them are
 //! reported at once.
 
-use std::{collections::HashMap, fmt, fs, num::NonZeroUsize, path::Path, time::Duration};
+mod fix;
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt, fs,
+    num::NonZeroUsize,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 
 use crate::duration::{format_duration, parse_duration};
+use crate::fix::{
+    dictionary::{Dictionary, FixVersion},
+    spec::FixSpec,
+};
 use crate::report::Warning;
 
 /// Default for `recv` and `expect_close` timeouts.
@@ -19,32 +32,77 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Errors listed per file before the rest are summarised.
 const MAX_ERRORS: usize = 20;
 
-const TOP_KEYS: &[&str] = &["name", "protocol", "connections", "messages", "actions"];
+const TOP_KEYS: &[&str] = &[
+    "name",
+    "protocol",
+    "connections",
+    "messages",
+    "actions",
+    "dictionary",
+    "session",
+];
 const ACTION_KINDS: &[&str] = &["send", "recv", "pause", "close", "expect_close"];
-const ACTION_OPTIONS: &[&str] = &["timeout"];
+const ACTION_OPTIONS: &[&str] = &["timeout", "as"];
+const PROTOCOLS: &[&str] = &["raw", "fix42", "fix44", "fix50sp2"];
 
 /// A loaded and validated scenario.
 #[derive(Debug, Clone)]
 pub struct Scenario {
     name: Option<String>,
     pub(crate) connections: NonZeroUsize,
+    pub(crate) protocol: Protocol,
     pub(crate) actions: Vec<Action>,
     warnings: Vec<Warning>,
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum Protocol {
+    Raw,
+    Fix(FixSetup),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FixSetup {
+    pub version: FixVersion,
+    pub dictionary: Arc<Dictionary>,
+    /// `None` for `session: none`.
+    pub session: Option<SessionConfig>,
+}
+
+/// CompIDs sparring uses and checks; unset ones mirror the client's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionConfig {
+    pub sender_comp_id: Option<String>,
+    pub target_comp_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum Action {
     Send(Message),
-    Recv { message: Message, timeout: Duration },
+    Recv {
+        message: Message,
+        timeout: Duration,
+        /// `as: name`: keep the received message for later templates.
+        capture: Option<String>,
+    },
     Pause(Duration),
     Close,
-    ExpectClose { timeout: Duration },
+    ExpectClose {
+        timeout: Duration,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Message {
     pub name: String,
-    pub bytes: Bytes,
+    pub body: MessageBody,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum MessageBody {
+    /// Bytes sent or expected exactly as written.
+    Raw(Bytes),
+    Fix(Arc<FixSpec>),
 }
 
 impl Scenario {
@@ -55,7 +113,7 @@ impl Scenario {
         let text = fs::read_to_string(path).map_err(|err| {
             ScenarioError::single(origin.clone(), None, format!("cannot read the file: {err}"))
         })?;
-        let mut scenario = parse(&text, origin.clone())?;
+        let mut scenario = parse(&text, origin.clone(), path.parent())?;
 
         if scenario.name.is_none() {
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
@@ -79,7 +137,7 @@ impl Scenario {
     /// Loads a scenario from YAML text. Without a `name` key it has no name
     /// until [`Scenario::named`] gives it one.
     pub fn from_yaml(text: &str) -> Result<Scenario, ScenarioError> {
-        parse(text, inline_origin(text))
+        parse(text, inline_origin(text), None)
     }
 
     /// Sets or overrides the scenario's name.
@@ -186,7 +244,9 @@ fn inline_origin(text: &str) -> String {
     }
 }
 
-fn parse(text: &str, origin: String) -> Result<Scenario, ScenarioError> {
+/// `base_dir` resolves relative paths in the scenario (a `dictionary` file);
+/// without one they are relative to the working directory.
+fn parse(text: &str, origin: String, base_dir: Option<&Path>) -> Result<Scenario, ScenarioError> {
     let docs = MarkedYaml::load_from_str(text).map_err(|err| {
         let marker = err.marker();
         ScenarioError::single(
@@ -209,6 +269,9 @@ fn parse(text: &str, origin: String) -> Result<Scenario, ScenarioError> {
 
     let mut parser = Parser {
         origin: &origin,
+        source: text,
+        base_dir,
+        protocol: None,
         diagnostics: Vec::new(),
         warnings: Vec::new(),
     };
@@ -232,16 +295,41 @@ fn parse(text: &str, origin: String) -> Result<Scenario, ScenarioError> {
 }
 
 /// A message as declared under `messages`, tracking whether any action uses it.
-/// `bytes` is `None` when the declaration was invalid: it's already reported,
+/// `parsed` is `None` when the declaration was invalid: it's already reported,
 /// so actions using it don't add an "unknown message" error on top.
 struct Declared<'y> {
-    bytes: Option<Bytes>,
+    parsed: Option<Parsed>,
     node: &'y MarkedYaml<'y>,
     used: bool,
 }
 
+/// A message body, plus what depends on the action using it: matchers only
+/// work in `recv`, templates only in `send` and after their capture.
+#[derive(Clone)]
+struct Parsed {
+    body: MessageBody,
+    matchers: Vec<Option<(usize, usize)>>,
+    /// Position and capture name of each `{{capture.Field}}`.
+    templates: Vec<(Option<(usize, usize)>, String)>,
+}
+
+impl Parsed {
+    fn raw(bytes: Bytes) -> Parsed {
+        Parsed {
+            body: MessageBody::Raw(bytes),
+            matchers: Vec::new(),
+            templates: Vec::new(),
+        }
+    }
+}
+
 struct Parser<'o> {
     origin: &'o str,
+    /// The YAML text, to read numbers exactly as written.
+    source: &'o str,
+    base_dir: Option<&'o Path>,
+    /// Known once the `protocol` key is valid.
+    protocol: Option<Protocol>,
     diagnostics: Vec<Diagnostic>,
     warnings: Vec<Warning>,
 }
@@ -251,6 +339,7 @@ impl<'y> Parser<'_> {
         let mut scenario = Scenario {
             name: None,
             connections: NonZeroUsize::MIN,
+            protocol: Protocol::Raw,
             actions: Vec::new(),
             warnings: Vec::new(),
         };
@@ -262,7 +351,9 @@ impl<'y> Parser<'_> {
             return scenario;
         };
 
-        let mut has_protocol = false;
+        let mut protocol_node = None;
+        let mut dictionary_node = None;
+        let mut session_node = None;
         let mut messages_node = None;
         let mut actions_node = None;
         for (key, value) in map {
@@ -272,10 +363,7 @@ impl<'y> Parser<'_> {
             };
             match name {
                 "name" => scenario.name = self.identifier(value, "name"),
-                "protocol" => {
-                    has_protocol = true;
-                    self.protocol(value);
-                }
+                "protocol" => protocol_node = Some(value),
                 "connections" => {
                     if let Some(connections) = self.connections(value) {
                         scenario.connections = connections;
@@ -283,14 +371,21 @@ impl<'y> Parser<'_> {
                 }
                 "messages" => messages_node = Some(value),
                 "actions" => actions_node = Some(value),
-                "session" | "dictionary" => self.error(key, from_fix(&format!("'{name}'"))),
+                "dictionary" => dictionary_node = Some((key, value)),
+                "session" => session_node = Some((key, value)),
                 "schema" | "framing" => self.error(key, from_sbe(&format!("'{name}'"))),
                 other => self.unknown(key, "key", other, TOP_KEYS),
             }
         }
 
-        if !has_protocol {
-            self.error(root, "missing 'protocol' (e.g. 'protocol: raw')");
+        match protocol_node {
+            Some(node) => {
+                self.protocol = self.protocol(node, dictionary_node, session_node);
+            }
+            None => self.error(root, "missing 'protocol' (e.g. 'protocol: raw')"),
+        }
+        if let Some(protocol) = &self.protocol {
+            scenario.protocol = protocol.clone();
         }
         let mut messages = messages_node
             .map(|node| self.messages(node))
@@ -310,25 +405,47 @@ impl<'y> Parser<'_> {
         scenario
     }
 
-    fn protocol(&mut self, node: &MarkedYaml) {
-        match as_str(node) {
-            Some("raw") => {}
-            Some(fix @ ("fix42" | "fix44" | "fix50sp2")) => self.error(
-                node,
-                format!(
-                    "protocol '{fix}' is available from FIX support (0.1.0); 0.0.x supports 'raw'"
-                ),
-            ),
-            Some("sbe") => self.error(
-                node,
-                "protocol 'sbe' is available from SBE support; 0.0.x supports 'raw'",
-            ),
-            Some(other) => self.unknown(node, "protocol", other, &["raw"]),
-            None => self.error(
-                node,
-                format!("'protocol' must be text, found {}", describe(node)),
-            ),
-        }
+    /// The protocol, with its FIX setup; `None` when it is invalid (reported).
+    fn protocol(
+        &mut self,
+        node: &MarkedYaml,
+        dictionary: Option<(&MarkedYaml, &MarkedYaml)>,
+        session: Option<(&MarkedYaml, &MarkedYaml)>,
+    ) -> Option<Protocol> {
+        let version = match as_str(node) {
+            Some("raw") => {
+                for (key, _) in [dictionary, session].into_iter().flatten() {
+                    let name = as_str(key).unwrap_or_default();
+                    self.error(key, format!("'{name}' applies to FIX protocols only"));
+                }
+                return Some(Protocol::Raw);
+            }
+            Some("fix42") => FixVersion::Fix42,
+            Some("fix44") => FixVersion::Fix44,
+            Some("fix50sp2") => FixVersion::Fix50Sp2,
+            Some("sbe") => {
+                self.error(node, "protocol 'sbe' is available from SBE support");
+                return None;
+            }
+            Some(other) => {
+                self.unknown(node, "protocol", other, PROTOCOLS);
+                return None;
+            }
+            None => {
+                self.error(
+                    node,
+                    format!("'protocol' must be text, found {}", describe(node)),
+                );
+                return None;
+            }
+        };
+        self.fix_setup(
+            version,
+            node,
+            dictionary.map(|(_, value)| value),
+            session.map(|(_, value)| value),
+        )
+        .map(Protocol::Fix)
     }
 
     fn connections(&mut self, node: &MarkedYaml) -> Option<NonZeroUsize> {
@@ -363,12 +480,11 @@ impl<'y> Parser<'_> {
             let Some(name) = self.identifier(key, "message name") else {
                 continue;
             };
-            let bytes = match &value.data {
-                YamlData::Value(Scalar::String(text)) => self.message_bytes(value, &name, text),
-                YamlData::Mapping(_) => {
-                    self.error(value, from_fix("messages written as field maps"));
-                    None
+            let parsed = match &value.data {
+                YamlData::Value(Scalar::String(text)) => {
+                    self.message_bytes(value, &name, text).map(Parsed::raw)
                 }
+                YamlData::Mapping(_) => self.field_map(value),
                 YamlData::Value(scalar) => {
                     let shown = scalar_text(scalar);
                     self.error(
@@ -391,7 +507,7 @@ impl<'y> Parser<'_> {
             messages.insert(
                 name,
                 Declared {
-                    bytes,
+                    parsed,
                     node: key,
                     used: false,
                 },
@@ -446,16 +562,24 @@ impl<'y> Parser<'_> {
 
         let mut actions = Vec::new();
         let mut ended_by: Option<&str> = None;
+        let mut captures = HashSet::new();
         for item in items {
             if let Some(ender) = ended_by {
                 let kind = action_kind(item).unwrap_or("an action");
                 self.error(item, format!("'{kind}' after '{ender}' can never run"));
                 break;
             }
-            if let Some(action) = self.action(item, messages) {
-                ended_by = match action {
+            if let Some(action) = self.action(item, messages, &captures) {
+                ended_by = match &action {
                     Action::Close => Some("close"),
                     Action::ExpectClose { .. } => Some("expect_close"),
+                    Action::Recv {
+                        capture: Some(name),
+                        ..
+                    } => {
+                        captures.insert(name.clone());
+                        None
+                    }
                     _ => None,
                 };
                 actions.push(action);
@@ -468,6 +592,7 @@ impl<'y> Parser<'_> {
         &mut self,
         item: &'y MarkedYaml<'y>,
         messages: &mut HashMap<String, Declared<'y>>,
+        captures: &HashSet<String>,
     ) -> Option<Action> {
         let map = match &item.data {
             YamlData::Value(Scalar::String(kind)) => {
@@ -522,10 +647,7 @@ impl<'y> Parser<'_> {
         let Some((kind, value)) = kind else {
             let mut explained = false;
             for (name, key, _) in &options {
-                if *name == "as" {
-                    self.error(key, from_fix("'as'"));
-                    explained = true;
-                } else if !ACTION_OPTIONS.contains(name) {
+                if !ACTION_OPTIONS.contains(name) {
                     self.unknown(key, "action", name, ACTION_KINDS);
                     explained = true;
                 }
@@ -541,6 +663,7 @@ impl<'y> Parser<'_> {
 
         let takes_timeout = matches!(kind, "recv" | "expect_close");
         let mut timeout = DEFAULT_TIMEOUT;
+        let mut capture = None;
         for (name, key, option) in options {
             match name {
                 "timeout" if takes_timeout => {
@@ -549,16 +672,29 @@ impl<'y> Parser<'_> {
                     }
                 }
                 "timeout" => self.error(key, format!("'{kind}' has no 'timeout'")),
-                "as" => self.error(key, from_fix("'as'")),
+                "as" if kind != "recv" => self.error(key, format!("'{kind}' has no 'as'")),
+                "as" if matches!(self.protocol, Some(Protocol::Raw)) => {
+                    self.error(
+                        key,
+                        "'as' captures FIX messages; raw messages have no fields",
+                    );
+                }
+                "as" => capture = self.identifier(option, "capture name"),
                 other => self.unknown(key, "option", other, ACTION_OPTIONS),
             }
         }
 
         match kind {
-            "send" => self.message_ref(value, kind, messages).map(Action::Send),
+            "send" => self
+                .message_ref(value, kind, messages, captures)
+                .map(Action::Send),
             "recv" => self
-                .message_ref(value, kind, messages)
-                .map(|message| Action::Recv { message, timeout }),
+                .message_ref(value, kind, messages, captures)
+                .map(|message| Action::Recv {
+                    message,
+                    timeout,
+                    capture,
+                }),
             "pause" => {
                 let duration = self.duration(value, false)?;
                 if duration.is_zero() {
@@ -583,43 +719,82 @@ impl<'y> Parser<'_> {
         }
     }
 
+    /// The message an action names or writes inline, checked against how the
+    /// action uses it.
     fn message_ref(
         &mut self,
         node: &MarkedYaml,
         kind: &str,
         messages: &mut HashMap<String, Declared<'y>>,
+        captures: &HashSet<String>,
     ) -> Option<Message> {
-        match &node.data {
+        let (name, parsed) = match &node.data {
             YamlData::Value(Scalar::String(name)) => {
                 if let Some(declared) = messages.get_mut(name.as_ref()) {
                     declared.used = true;
-                    return declared.bytes.clone().map(|bytes| Message {
-                        name: name.to_string(),
-                        bytes,
-                    });
+                    (name.to_string(), declared.parsed.clone()?)
+                } else if let Some(parsed) = self.bare_message_type(name) {
+                    (name.to_string(), parsed)
+                } else {
+                    let known: Vec<&str> = messages.keys().map(String::as_str).collect();
+                    let hint = suggestion(name, &known)
+                        .map(|s| format!(", did you mean '{s}'?"))
+                        .unwrap_or_default();
+                    self.error(
+                        node,
+                        format!("{kind} references unknown message '{name}'{hint}"),
+                    );
+                    return None;
                 }
-                let known: Vec<&str> = messages.keys().map(String::as_str).collect();
-                let hint = suggestion(name, &known)
-                    .map(|s| format!(", did you mean '{s}'?"))
-                    .unwrap_or_default();
-                self.error(
-                    node,
-                    format!("{kind} references unknown message '{name}'{hint}"),
-                );
-                None
             }
             YamlData::Mapping(_) => {
-                self.error(node, from_fix("inline messages written as field maps"));
-                None
+                let parsed = self.field_map(node)?;
+                let MessageBody::Fix(spec) = &parsed.body else {
+                    return None;
+                };
+                (spec.name.clone(), parsed)
             }
             _ => {
                 self.error(
                     node,
                     format!("'{kind}' needs a message name, found {}", describe(node)),
                 );
-                None
+                return None;
+            }
+        };
+
+        if kind == "recv" {
+            if let (Some(Protocol::Fix(fix)), MessageBody::Raw(_)) = (&self.protocol, &parsed.body)
+            {
+                let protocol = fix.version.protocol();
+                self.error(
+                    node,
+                    format!(
+                        "recv of raw message '{name}' is not supported with protocol {protocol}; \
+                         describe it by fields"
+                    ),
+                );
+            }
+            for (at, _) in &parsed.templates {
+                self.error_at(*at, "templates like '{{order.ClOrdID}}' work in send only");
+            }
+        } else {
+            for at in &parsed.matchers {
+                self.error_at(*at, "matchers work in recv only");
+            }
+            for (at, capture) in &parsed.templates {
+                if !captures.contains(capture) {
+                    self.error_at(
+                        *at,
+                        format!("no earlier recv captures a message 'as: {capture}'"),
+                    );
+                }
             }
         }
+        Some(Message {
+            name,
+            body: parsed.body,
+        })
     }
 
     fn duration(&mut self, node: &MarkedYaml, is_timeout: bool) -> Option<Duration> {
@@ -681,7 +856,10 @@ impl<'y> Parser<'_> {
     }
 
     fn error(&mut self, node: &MarkedYaml, message: impl Into<String>) {
-        let at = position(node);
+        self.error_at(position(node), message);
+    }
+
+    fn error_at(&mut self, at: Option<(usize, usize)>, message: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             line: at.map(|(line, _)| line),
             column: at.map(|(_, column)| column),
@@ -696,10 +874,6 @@ impl<'y> Parser<'_> {
             None => format!("{}: ", self.origin),
         }
     }
-}
-
-fn from_fix(what: &str) -> String {
-    format!("{what} is available from FIX support (0.1.0)")
 }
 
 fn from_sbe(what: &str) -> String {
@@ -782,7 +956,15 @@ impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Action::Send(message) => write!(f, "send '{}'", message.name),
-            Action::Recv { message, .. } => write!(f, "recv '{}'", message.name),
+            Action::Recv {
+                message, capture, ..
+            } => {
+                write!(f, "recv '{}'", message.name)?;
+                match capture {
+                    Some(capture) => write!(f, " as {capture}"),
+                    None => Ok(()),
+                }
+            }
             Action::Pause(duration) => write!(f, "pause {}", format_duration(*duration)),
             Action::Close => f.write_str("close"),
             Action::ExpectClose { .. } => f.write_str("expect_close"),

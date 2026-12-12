@@ -69,6 +69,7 @@ fn suites(report: &Report) -> Vec<Suite> {
                         .warnings
                         .iter()
                         .map(ToString::to_string)
+                        .chain(connection.session.iter().map(ToString::to_string))
                         .collect(),
                     time: connection.actions.iter().map(|a| a.duration).sum(),
                 }),

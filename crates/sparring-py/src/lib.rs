@@ -295,6 +295,16 @@ mod _core {
                 entry.set_item("number", connection.number)?;
                 entry.set_item("peer", connection.peer.map(socket_address))?;
                 entry.set_item("warnings", strings(&connection.warnings))?;
+                let session = PyList::empty(py);
+                for message in &connection.session {
+                    let row = PyDict::new(py);
+                    row.set_item("started", message.started.as_secs_f64())?;
+                    row.set_item("direction", message.direction.as_str())?;
+                    row.set_item("message", &message.message)?;
+                    row.set_item("text", &message.text)?;
+                    session.append(row)?;
+                }
+                entry.set_item("session", session)?;
                 let actions = PyList::empty(py);
                 for action in &connection.actions {
                     let row = PyDict::new(py);

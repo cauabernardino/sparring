@@ -16,6 +16,8 @@ workspace = true
 
 [dependencies]
 bytes = "1.12"
+regex = "1.13.2"
+roxmltree = "0.21.3"
 saphyr = "0.4.1"
 socket2 = "0.6"
 thiserror = "2.0"

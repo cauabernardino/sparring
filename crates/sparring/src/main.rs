@@ -103,11 +103,32 @@ async fn run(args: RunArgs) -> Result<bool, String> {
     tokio::spawn(stop_on_signal(run.stop_handle()));
     let report = run.finished().await;
     print!("{report}");
+    if args.verbose > 0 {
+        print_session_traffic(&report);
+    }
 
     if let Some(path) = &args.report {
         write_junit(&report, path)?;
     }
     Ok(report.passed())
+}
+
+/// What the FIX session handled by itself, per connection.
+fn print_session_traffic(report: &Report) {
+    for scenario in &report.scenarios {
+        for connection in &scenario.connections {
+            if connection.session.is_empty() {
+                continue;
+            }
+            println!(
+                "{} connection {} session traffic:",
+                scenario.name, connection.number
+            );
+            for message in &connection.session {
+                println!("  {:.3}s {message}", message.started.as_secs_f64());
+            }
+        }
+    }
 }
 
 /// Loads every file, reporting all of their errors rather than the first.

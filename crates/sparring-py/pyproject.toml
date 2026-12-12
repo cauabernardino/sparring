@@ -5,7 +5,7 @@ description = "Python bindings for sparring: script a protocol session and test 
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE", "LICENSE-QUICKFIX"]
 maintainers = [{ name = "Cauã Bernardino" }]
 keywords = ["mock", "testing", "protocol", "fix", "sbe"]
 classifiers = [
@@ -41,6 +41,7 @@ cache-keys = [
     { file = "../../Cargo.lock" },
     { file = "../sparring-core/Cargo.toml" },
     { file = "../sparring-core/src/**/*.rs" },
+    { file = "../sparring-core/dictionaries/*.xml" },
 ]
 
 [build-system]
@@ -50,5 +51,6 @@ build-backend = "maturin"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "simplefix>=1.0.17",
     "ty>=1.4.0",
 ]

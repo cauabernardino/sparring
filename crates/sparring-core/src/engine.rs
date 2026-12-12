@@ -1,5 +1,7 @@
 //! Plays a scenario's actions on one connection.
 
+mod fix;
+
 use std::{
     io::{self, Read},
     sync::Arc,
@@ -22,7 +24,7 @@ use crate::{
         ActionKind, ActionResult, ConnectionResult, Detail, DetailKind, RunOutcome, Status, Warning,
     },
     run::RunEnd,
-    scenario::{Action, Scenario},
+    scenario::{Action, Message, MessageBody, Protocol, Scenario},
 };
 
 /// Most leftover bytes read when checking for data nothing expected.
@@ -66,6 +68,10 @@ pub(crate) async fn play(
     let mut connection = Connection {
         stream,
         buffer: BytesMut::with_capacity(8 * 1024),
+        fix: match &scenario.protocol {
+            Protocol::Raw => None,
+            Protocol::Fix(setup) => Some(fix::FixConnection::new(setup, run_started)),
+        },
     };
     let mut results = Vec::with_capacity(scenario.actions.len());
     let mut skip_reason = None;
@@ -146,6 +152,10 @@ pub(crate) async fn play(
         peer,
         actions: results,
         warnings,
+        session: connection
+            .fix
+            .map(fix::FixConnection::into_session_log)
+            .unwrap_or_default(),
     }
 }
 
@@ -191,21 +201,47 @@ struct Connection {
     stream: TcpStream,
     /// Bytes received and not yet consumed by an action.
     buffer: BytesMut,
+    /// Session, captures and codec of a FIX scenario.
+    fix: Option<fix::FixConnection>,
 }
 
 impl Connection {
     async fn perform(&mut self, action: &Action) -> Outcome {
-        match action {
-            Action::Send(message) => self.send(&message.bytes).await,
-            Action::Recv { message, timeout } => self.recv(&message.bytes, *timeout).await,
-            Action::Pause(duration) => {
+        // Taken out for the action so FIX code can borrow it next to `self`.
+        let mut fix = self.fix.take();
+        let outcome = match (action, fix.as_mut()) {
+            (Action::Send(message), fix) => match (&message.body, fix) {
+                (MessageBody::Raw(bytes), _) => self.send(bytes).await,
+                (MessageBody::Fix(spec), Some(fix)) => self.send_fix(fix, spec).await,
+                (MessageBody::Fix(_), None) => not_fix(message),
+            },
+            (
+                Action::Recv {
+                    message,
+                    timeout,
+                    capture,
+                },
+                fix,
+            ) => match (&message.body, fix) {
+                (MessageBody::Raw(bytes), _) => self.recv(bytes, *timeout).await,
+                (MessageBody::Fix(spec), Some(fix)) => {
+                    self.recv_fix(fix, spec, *timeout, capture.as_deref()).await
+                }
+                (MessageBody::Fix(_), None) => not_fix(message),
+            },
+            (Action::Pause(duration), _) => {
                 time::sleep(*duration).await;
                 Outcome::passed()
             }
             // Closing happens once the actions are over, after the leftover check.
-            Action::Close => Outcome::passed(),
-            Action::ExpectClose { timeout } => self.expect_close(*timeout).await,
-        }
+            (Action::Close, _) => Outcome::passed(),
+            (Action::ExpectClose { timeout }, Some(fix)) => {
+                self.expect_close_fix(fix, *timeout).await
+            }
+            (Action::ExpectClose { timeout }, None) => self.expect_close(*timeout).await,
+        };
+        self.fix = fix;
+        outcome
     }
 
     async fn send(&mut self, bytes: &[u8]) -> Outcome {
@@ -256,24 +292,32 @@ impl Connection {
                 return Outcome::passed();
             }
 
-            match self.stream.read_buf(&mut self.buffer).await {
-                Ok(0) => {
-                    return Outcome::with(
-                        Status::Failed,
-                        DetailKind::Closed,
-                        format!("client closed the connection{}", self.received_so_far()),
-                    );
-                }
-                Ok(_) => {}
-                Err(err) if is_reset(&err) => {
-                    return Outcome::with(
-                        Status::Failed,
-                        DetailKind::Closed,
-                        format!("client reset the connection{}", self.received_so_far()),
-                    );
-                }
-                Err(err) => return Outcome::with(Status::Error, DetailKind::Io, err.to_string()),
+            if let Err(outcome) = self.fill().await {
+                return outcome;
             }
+        }
+    }
+
+    /// Reads more bytes into the buffer; the client closing or resetting the
+    /// connection fails the action waiting for them.
+    async fn fill(&mut self) -> Result<(), Outcome> {
+        match self.stream.read_buf(&mut self.buffer).await {
+            Ok(0) => Err(Outcome::with(
+                Status::Failed,
+                DetailKind::Closed,
+                format!("client closed the connection{}", self.received_so_far()),
+            )),
+            Ok(_) => Ok(()),
+            Err(err) if is_reset(&err) => Err(Outcome::with(
+                Status::Failed,
+                DetailKind::Closed,
+                format!("client reset the connection{}", self.received_so_far()),
+            )),
+            Err(err) => Err(Outcome::with(
+                Status::Error,
+                DetailKind::Io,
+                err.to_string(),
+            )),
         }
     }
 
@@ -363,6 +407,15 @@ impl Connection {
             )
         }
     }
+}
+
+/// A FIX message in a raw scenario: loading never builds one.
+fn not_fix(message: &Message) -> Outcome {
+    Outcome::with(
+        Status::Error,
+        DetailKind::Io,
+        format!("message '{}' needs a FIX protocol", message.name),
+    )
 }
 
 fn is_reset(err: &io::Error) -> bool {

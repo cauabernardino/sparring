@@ -22,8 +22,10 @@
 //! `#[tokio::test(flavor = "multi_thread")]` or an async client.
 
 mod bytes_fmt;
+mod codec;
 mod duration;
 mod engine;
+mod fix;
 mod junit;
 mod report;
 mod run;
@@ -31,8 +33,8 @@ mod scenario;
 
 pub use duration::{DurationError, parse_duration};
 pub use report::{
-    ActionKind, ActionResult, ConnectionResult, Detail, DetailKind, Report, RunOutcome,
-    ScenarioFailure, ScenarioResult, Status, Warning,
+    ActionKind, ActionResult, ConnectionResult, Detail, DetailKind, Direction, Report, RunOutcome,
+    ScenarioFailure, ScenarioResult, SessionMessage, Status, Warning,
 };
 pub use run::{Run, RunBuilder, ScenarioSource, StartError, StopHandle};
 pub use scenario::{Diagnostic, Scenario, ScenarioError};

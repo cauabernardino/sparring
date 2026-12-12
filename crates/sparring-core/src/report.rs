@@ -55,6 +55,28 @@ pub struct ConnectionResult {
     /// Every action of the scenario, in order.
     pub actions: Vec<ActionResult>,
     pub warnings: Vec<Warning>,
+    /// Messages the FIX session handled by itself, in order. Not assertions.
+    pub session: Vec<SessionMessage>,
+}
+
+/// A message the session received and answered, or sent by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMessage {
+    /// Offset from the start of the run.
+    pub started: Duration,
+    pub direction: Direction,
+    /// Message type by dictionary name, e.g. `Heartbeat`.
+    pub message: String,
+    /// The message as one line, `|` standing for SOH.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// From the client.
+    In,
+    /// From sparring.
+    Out,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +130,12 @@ pub enum DetailKind {
     Io,
     /// A passing action with something worth knowing, e.g. a reset instead of a close.
     Note,
+    /// Bytes that can't be read as a message of the protocol.
+    Garbled,
+    /// A header the session rejects: sequence number, CompIDs, BeginString.
+    Session,
+    /// A template reads a field its captured message doesn't have.
+    Template,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +228,27 @@ impl Status {
     }
 }
 
+impl Direction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Direction::In => "in",
+            Direction::Out => "out",
+        }
+    }
+}
+
+impl fmt::Display for SessionMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "session {}: {} {}",
+            self.direction.as_str(),
+            self.message,
+            self.text
+        )
+    }
+}
+
 impl RunOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -222,6 +271,9 @@ impl DetailKind {
             DetailKind::PreviousFailure => "previous_failure",
             DetailKind::Io => "io",
             DetailKind::Note => "note",
+            DetailKind::Garbled => "garbled",
+            DetailKind::Session => "session",
+            DetailKind::Template => "template",
         }
     }
 }

@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 Status = Literal["passed", "failed", "error", "skipped"]
 Outcome = Literal["finished", "timed_out", "stopped"]
+Direction = Literal["in", "out"]
 
 
 @dataclass(frozen=True)
@@ -26,10 +27,24 @@ class ActionResult:
     """Seconds from the start of the run."""
     duration: float
     detail_kind: str | None
-    """e.g. `mismatch`, `timeout`, `closed`, `unexpected_data`, `run_timeout`."""
+    """e.g. `mismatch`, `timeout`, `closed`, `unexpected_data`, `garbled`, `session`."""
     detail: str | None
     is_assertion: bool
     """`recv` and `expect_close` check the client; the rest are steps."""
+
+
+@dataclass(frozen=True)
+class SessionMessage:
+    """A message the FIX session received and answered, or sent by itself."""
+
+    started: float
+    """Seconds from the start of the run."""
+    direction: Direction
+    """`in` from the client, `out` from sparring."""
+    message: str
+    """Message type by dictionary name, e.g. `Heartbeat`."""
+    text: str
+    """The message as one line, `|` standing for SOH."""
 
 
 @dataclass(frozen=True)
@@ -39,6 +54,8 @@ class ConnectionResult:
     peer: tuple[str, int] | None
     actions: list[ActionResult]
     warnings: list[str]
+    session: list[SessionMessage]
+    """What the FIX session handled by itself; not assertions."""
 
 
 @dataclass(frozen=True)
@@ -101,6 +118,7 @@ class Report:
                             peer=tuple(connection["peer"]) if connection["peer"] else None,
                             warnings=connection["warnings"],
                             actions=[ActionResult(**action) for action in connection["actions"]],
+                            session=[SessionMessage(**message) for message in connection["session"]],
                         )
                         for connection in scenario["connections"]
                     ],

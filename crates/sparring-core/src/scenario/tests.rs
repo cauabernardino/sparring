@@ -1,4 +1,5 @@
 use super::*;
+use crate::fix::spec::Rule;
 
 fn load(yaml: &str) -> Scenario {
     Scenario::from_yaml(yaml).unwrap_or_else(|err| panic!("{err}"))
@@ -83,14 +84,15 @@ messages:
 actions: [send: binary, send: text]
 "#,
     );
-    let Action::Send(binary) = &scenario.actions[0] else {
-        panic!()
+    let raw = |action: &Action| match action {
+        Action::Send(Message {
+            body: MessageBody::Raw(bytes),
+            ..
+        }) => bytes.clone(),
+        other => panic!("{other} is not a raw send"),
     };
-    let Action::Send(text) = &scenario.actions[1] else {
-        panic!()
-    };
-    assert_eq!(binary.bytes[..], [0x00, 0x7F, 0x80, 0xFF]);
-    assert_eq!(text.bytes[..], *b"+hello");
+    assert_eq!(raw(&scenario.actions[0])[..], [0x00, 0x7F, 0x80, 0xFF]);
+    assert_eq!(raw(&scenario.actions[1])[..], *b"+hello");
 }
 
 #[test]
@@ -112,14 +114,10 @@ fn protocol_is_required() {
 }
 
 #[test]
-fn later_protocols_point_to_their_milestone() {
-    assert_eq!(
-        errors("protocol: fix44\nactions: [close]"),
-        ["1:11: protocol 'fix44' is available from FIX support (0.1.0); 0.0.x supports 'raw'"]
-    );
+fn unsupported_protocols_are_rejected() {
     assert_eq!(
         errors("protocol: sbe\nactions: [close]"),
-        ["1:11: protocol 'sbe' is available from SBE support; 0.0.x supports 'raw'"]
+        ["1:11: protocol 'sbe' is available from SBE support"]
     );
     assert_eq!(
         errors("protocol: rwa\nactions: [close]"),
@@ -128,7 +126,7 @@ fn later_protocols_point_to_their_milestone() {
 }
 
 #[test]
-fn reserved_keys_point_to_their_milestone() {
+fn fix_features_need_a_fix_protocol() {
     let errors = errors(
         r#"
 protocol: raw
@@ -148,11 +146,11 @@ actions:
     assert_eq!(
         errors,
         [
-            "3:1: 'session' is available from FIX support (0.1.0)",
             "4:1: 'schema' is available from SBE support",
-            "7:5: messages written as field maps is available from FIX support (0.1.0)",
-            "11:5: 'as' is available from FIX support (0.1.0)",
-            "13:7: inline messages written as field maps is available from FIX support (0.1.0)",
+            "3:1: 'session' applies to FIX protocols only",
+            "7:5: messages written as field maps need a FIX protocol, e.g. 'protocol: fix44'",
+            "11:5: 'as' captures FIX messages; raw messages have no fields",
+            "13:7: messages written as field maps need a FIX protocol, e.g. 'protocol: fix44'",
         ]
     );
 }
@@ -368,4 +366,248 @@ fn suggestions() {
         Some("expect_close")
     );
     assert_eq!(suggestion("banana", ACTION_KINDS), None);
+}
+
+// FIX (local/specs/fix.md)
+
+const NEW_ORDER: &str = r#"
+name: new_order_ack
+protocol: fix44
+messages:
+  ack:
+    ExecutionReport:
+      OrderID: "EX-1"
+      ExecType: New
+      ClOrdID: "{{order.ClOrdID}}"
+      AvgPx: 100.50
+actions:
+  - recv: { Logon: { HeartBtInt: 30 } }
+  - recv:
+      NewOrderSingle:
+        ClOrdID: { regex: "^ORD-\\d+$" }
+        Side: { one_of: [Buy, Sell] }
+        OrderQty: 100
+        Account: { present }
+        Text: { absent }
+    as: order
+  - send: ack
+  - recv: Logout
+  - expect_close
+"#;
+
+fn fix_spec(action: &Action) -> &FixSpec {
+    match action {
+        Action::Send(message) | Action::Recv { message, .. } => match &message.body {
+            MessageBody::Fix(spec) => spec,
+            MessageBody::Raw(_) => panic!("{action} is raw"),
+        },
+        _ => panic!("{action} has no message"),
+    }
+}
+
+fn rules(spec: &FixSpec) -> Vec<(u32, String)> {
+    spec.fields
+        .iter()
+        .map(|field| {
+            let rule = match &field.rule {
+                Rule::Value(value) => format!("= {value}"),
+                Rule::Template(parts) => format!("template {parts:?}"),
+                Rule::Regex(regex) => format!("regex {regex}"),
+                Rule::OneOf(values) => format!("one of {values:?}"),
+                Rule::Present => "present".to_owned(),
+                Rule::Absent => "absent".to_owned(),
+            };
+            (field.tag, rule)
+        })
+        .collect()
+}
+
+#[test]
+fn loads_a_fix_scenario() {
+    let scenario = load(NEW_ORDER);
+
+    let shown: Vec<String> = scenario.actions.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        shown,
+        [
+            "recv 'Logon'",
+            "recv 'NewOrderSingle' as order",
+            "send 'ack'",
+            "recv 'Logout'",
+            "expect_close"
+        ]
+    );
+    assert!(scenario.warnings().is_empty(), "{:?}", scenario.warnings());
+    assert!(matches!(
+        &scenario.protocol,
+        Protocol::Fix(fix) if fix.version == FixVersion::Fix44 && fix.session.is_some()
+    ));
+
+    let order = fix_spec(&scenario.actions[1]);
+    assert_eq!(order.msg_type, "D");
+    assert_eq!(
+        rules(order),
+        [
+            (11, r"regex ^ORD-\d+$".to_owned()),
+            (54, r#"one of ["1", "2"]"#.to_owned()),
+            (38, "= 100".to_owned()),
+            (1, "present".to_owned()),
+            (58, "absent".to_owned()),
+        ]
+    );
+
+    let ack = fix_spec(&scenario.actions[2]);
+    assert_eq!(ack.name, "ExecutionReport");
+    assert_eq!(
+        rules(ack),
+        [
+            (37, "= EX-1".to_owned()),
+            (150, "= 0".to_owned()),
+            (
+                11,
+                r#"template [Captured { capture: "order", tag: 11 }]"#.to_owned()
+            ),
+            (6, "= 100.50".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn reports_every_fix_error_with_its_position() {
+    let errors = errors(
+        r#"
+protocol: fix44
+session:
+  sender_comp_id: EXCH
+  heartbeat: auto
+  sender: X
+messages:
+  ack:
+    ExecutionReport:
+      ClOrdId: x
+      Side: { regex: "(" }
+      OrderQty: { gt: 1 }
+      Text:
+      NoPartyIDs: 1
+      LastPx: "{{nope.Price}}"
+      Price: "{{order.Prise}}"
+  garbled: "8=FIX.4.4\x01"
+actions:
+  - recv: { NewOrderSingel: {} }
+  - recv: garbled
+  - recv: { NewOrderSingle: { ClOrdID: "{{x.ClOrdID}}" } }
+  - send: { Heartbeat: { TestReqID: { present } } }
+  - send: ack
+    as: order
+"#,
+    );
+    assert_eq!(
+        errors,
+        [
+            "5:3: 'heartbeat' is available from 0.2.0",
+            "6:3: unknown session key 'sender'",
+            "10:7: unknown field 'ClOrdId', did you mean 'ClOrdID'?",
+            "11:22: invalid regex: regex parse error:\n    (\n    ^\nerror: unclosed group",
+            "12:19: unknown matcher 'gt'",
+            "13:11: Text (58) needs a value; write '{ absent }' to expect it missing",
+            "14:7: repeating groups are available from 0.2.0",
+            "16:14: unknown field 'Prise' in '{{order.Prise}}', did you mean 'Price'?",
+            "19:13: unknown message type 'NewOrderSingel', did you mean 'NewOrderSingle'?",
+            "20:11: recv of raw message 'garbled' is not supported with protocol fix44; describe it by fields",
+            "21:40: templates like '{{order.ClOrdID}}' work in send only",
+            "22:37: matchers work in recv only",
+            "24:5: 'send' has no 'as'",
+            "15:15: no earlier recv captures a message 'as: nope'",
+        ]
+    );
+}
+
+fn warnings(scenario: &Scenario) -> Vec<&str> {
+    scenario
+        .warnings()
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect()
+}
+
+#[test]
+fn venue_specific_fields_and_values_load_with_warnings() {
+    let scenario = load(
+        r#"
+protocol: fix44
+session: none
+actions:
+  - recv:
+      NewOrderSingle:
+        Side: Sideways
+        LastPx: 1
+        "5001": venue
+  - send: { U5: { 5002: x } }
+"#,
+    );
+
+    assert!(matches!(&scenario.protocol, Protocol::Fix(fix) if fix.session.is_none()));
+    assert_eq!(
+        warnings(&scenario),
+        [
+            "<inline>:7:15: 'Sideways' is not a value of Side (54); used as written",
+            "<inline>:8:9: LastPx (31) is not part of NewOrderSingle in the dictionary",
+            "<inline>:9:9: tag 5001 is not part of NewOrderSingle in the dictionary",
+        ]
+    );
+    let custom = fix_spec(&scenario.actions[1]);
+    assert_eq!(
+        (custom.name.as_str(), custom.msg_type.as_str()),
+        ("U5", "U5")
+    );
+    assert_eq!(rules(custom), [(5002, "= x".to_owned())]);
+}
+
+#[test]
+fn templates_mix_text_and_captured_fields() {
+    let scenario = load(
+        r#"
+protocol: fix44
+actions:
+  - recv: NewOrderSingle
+    as: order
+  - send: { ExecutionReport: { ExecID: "EX-{{order.ClOrdID}}-{{ order.38 }}" } }
+"#,
+    );
+    assert_eq!(
+        rules(fix_spec(&scenario.actions[1])),
+        [(
+            17,
+            r#"template [Text("EX-"), Captured { capture: "order", tag: 11 }, Text("-"), Captured { capture: "order", tag: 38 }]"#
+                .to_owned()
+        )]
+    );
+}
+
+#[test]
+fn dictionary_files_are_relative_to_the_scenario() {
+    let dir = std::env::temp_dir().join(format!("sparring-dictionary-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("venue.xml"),
+        "<fix>\n <messages>\n  <message name='Order' msgtype='D'>\n   <field name='Price'/>\n  </message>\n </messages>\n</fix>",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("venue.yaml"),
+        "protocol: fix44\ndictionary: venue.xml\nactions: [close]\n",
+    )
+    .unwrap();
+
+    let err = Scenario::from_file(dir.join("venue.yaml")).expect_err("broken dictionary");
+    let venue = dir.join("venue.xml");
+    assert_eq!(
+        err.diagnostics()[0].message,
+        format!("{}:4:4: unknown field 'Price'", venue.display())
+    );
+    assert_eq!(
+        (err.diagnostics()[0].line, err.diagnostics()[0].column),
+        (Some(2), Some(13))
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
