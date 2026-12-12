@@ -56,7 +56,7 @@ Each item in the list is one action. The action is the key, and its options are 
 |---|---|---|---|---|
 | `send` | message | | no | Writes the message |
 | `recv` | message | `timeout` (default `10s`), `as` (FIX) | **yes** | Waits for the message and compares it |
-| `pause` | duration | | no | Waits. It keeps the data that the client sends for the next `recv` |
+| `pause` | duration | | no | Waits. It keeps the data that the client sends for the next `recv`. With FIX, the session continues to answer ([FIX](fix.md#who-gets-these-messages)) |
 | `close` | | | no | Closes the connection |
 | `expect_close` | | `timeout` (default `10s`) | **yes** | Expects the client to close the connection and to send nothing more |
 

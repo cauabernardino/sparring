@@ -30,6 +30,7 @@ use crate::{
 /// Most leftover bytes read when checking for data nothing expected.
 const LEFTOVER_LIMIT: usize = 64 * 1024;
 
+#[derive(Clone)]
 struct Outcome {
     status: Status,
     detail: Option<Detail>,
@@ -224,7 +225,7 @@ impl Connection {
             let outcome = tokio::select! {
                 biased;
                 outcome = end.wait() => interrupted(outcome, action),
-                outcome = self.perform(action, fix.as_deref_mut()) => outcome,
+                outcome = self.perform(&actions[index..], fix.as_deref_mut()) => outcome,
             };
             debug!("{}: {action} {}", self.label, outcome.status.as_str());
             results.push(result(
@@ -249,11 +250,20 @@ impl Connection {
         (results, ending)
     }
 
-    /// Performs one action; `fix` is the FIX state when the scenario has one.
-    async fn perform(&mut self, action: &Action, fix: Option<&mut fix::FixConnection>) -> Outcome {
+    /// Performs the first of `upcoming`, the actions still to play; `fix` is
+    /// the FIX state when the scenario has one.
+    async fn perform(
+        &mut self,
+        upcoming: &[Action],
+        fix: Option<&mut fix::FixConnection>,
+    ) -> Outcome {
+        let Some(action) = upcoming.first() else {
+            return Outcome::passed();
+        };
         match action {
             Action::Send { body, .. } => match (body, fix) {
-                (SendBody::Raw(bytes), _) => self.send(bytes).await,
+                (SendBody::Raw(bytes), Some(fix)) => self.send_raw_fix(fix, bytes).await,
+                (SendBody::Raw(bytes), None) => self.send(bytes).await,
                 (SendBody::Fix(outgoing), Some(fix)) => self.send_fix(fix, outgoing).await,
                 (SendBody::Fix(_), None) => needs_fix(action),
             },
@@ -265,19 +275,22 @@ impl Connection {
             } => match (body, fix) {
                 (RecvBody::Raw(bytes), _) => self.recv(bytes, *timeout).await,
                 (RecvBody::Fix(expected), Some(fix)) => {
-                    self.recv_fix(fix, expected, *timeout, capture.as_deref())
+                    self.recv_fix(fix, upcoming, expected, *timeout, capture.as_deref())
                         .await
                 }
                 (RecvBody::Fix(_), None) => needs_fix(action),
             },
-            Action::Pause(duration) => {
-                time::sleep(*duration).await;
-                Outcome::passed()
-            }
+            Action::Pause(duration) => match fix {
+                Some(fix) => self.pause_fix(fix, upcoming, *duration).await,
+                None => {
+                    time::sleep(*duration).await;
+                    Outcome::passed()
+                }
+            },
             // Closing happens once the actions are over, after the leftover check.
             Action::Close => Outcome::passed(),
             Action::ExpectClose { timeout } => match fix {
-                Some(fix) => self.expect_close_fix(fix, *timeout).await,
+                Some(fix) => self.expect_close_fix(fix, upcoming, *timeout).await,
                 None => self.expect_close(*timeout).await,
             },
         }

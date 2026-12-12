@@ -153,14 +153,14 @@ The CompIDs are present only when you set them, or after the first message from 
 
 ### What the session checks
 
-The session checks each received message before the `recv` compares it:
+The session checks each message when it arrives:
 
 - The first message must be a Logon.
 - `BeginString` must agree with the protocol.
-- `SenderCompID` and `TargetCompID` must be present. Their values must agree with the [CompIDs](#compids) of the session.
+- `SenderCompID` and `TargetCompID` must be present. Their values must agree with the CompIDs of the session ([Session settings](#session-settings)).
 - `MsgSeqNum` must be present and a number. It must be one more than the previous number. The Logon from the client sets the first number.
 
-If a check fails, the current `recv` fails. Example: `MsgSeqNum 5, expected 3`.
+If a check fails, the current action fails, also when it is a `pause`. Example: `MsgSeqNum 5, expected 3`.
 
 ### What the session answers
 
@@ -171,30 +171,49 @@ If a check fails, the current `recv` fails. Example: `MsgSeqNum 5, expected 3`.
 | Heartbeat | nothing |
 | Logout | Logout |
 
+### Heartbeats and silent clients
+
+After its Logon reply, the session watches the time, as a real venue does. It uses the `HeartBtInt` from the Logon of the client:
+
+| When | The session |
+|---|---|
+| sparring sent nothing for `HeartBtInt` seconds | sends a Heartbeat |
+| the client sent nothing for 1.2 × `HeartBtInt` | sends a TestRequest with `TestReqID=TEST-1` (then `TEST-2`, …) |
+| the client sent nothing for 2.4 × `HeartBtInt` | fails the current action, sends a Logout with `Text=heartbeat timeout`, and closes the connection |
+
+Each message counts, not only heartbeats. The failure reads: `client sent nothing for 2400ms; no answer to TestRequest TEST-1`. These are the same factors as in QuickFIX ([`SessionState.h`](https://github.com/quickfix/quickfix/blob/master/src/C%2B%2B/SessionState.h)).
+
+The timers stop after a Logout, from the client or from sparring. While a TestRequest waits for an answer, the session sends no Heartbeat, as in QuickFIX. `HeartBtInt=0` or `heartbeat: off` ([Session settings](#session-settings)) turns them off.
+
+With `HeartBtInt=30`, a short test does not see these messages. To test them, log on with a small value, such as `HeartBtInt=1`.
+
 ### Who gets these messages
 
-It depends on the current action:
+The session reads all the time while an action waits for the client: during a `recv`, a `pause` or an `expect_close`. A `send` takes almost no time. The session decides who gets each message when the message arrives. The decision depends on the next action that reads, a `recv` or an `expect_close`:
 
-- **The action is a `recv` for that type** (for example, `- recv: Logout`). The action gets the message and checks it like all other messages. When the `recv` passes, the session sends its answer.
-- **Any other action.** The session takes the message and sends its answer, if it has one. The actions do not see the message. For example, a Heartbeat that comes while a `recv` waits for an order does not cause a failure.
+- **That action is a `recv` for the same type** (for example, `- recv: Logout`). The action gets the message and checks it like all other messages. When the `recv` passes, the session sends its answer.
+- **Any other case.** The session takes the message and sends its answer immediately, if it has one. The actions do not see the message. For example, a Heartbeat that comes while a `recv` waits for an order does not cause a failure.
+
+Application messages always go to the actions, in the order that they arrive.
 
 So `- recv: Logon` is optional. If you do not write it, the session still answers the Logon. Write it when you want to check the fields of the Logon.
 
 `expect_close` works in the same way. Before the client closes the connection, the session takes a Logon, Heartbeat, TestRequest or Logout, and answers it. A reset also counts as a close.
 
-The session reads only while an action waits for the client. If a TestRequest comes during a `pause` or a `send`, the session answers it when the next action reads.
-
 The report shows all the messages that the session handled as **session traffic**. This includes session messages that come after the last action.
 
-### CompIDs
+### Session settings
 
 ```yaml
 session:
   sender_comp_id: VENUE   # optional
   target_comp_id: DESK-7  # optional
+  heartbeat: off          # optional: on (default) or off
 ```
 
-If you do not set them, sparring takes them from the first message of the client. The TargetCompID of the client becomes the SenderCompID of sparring, and the opposite. After that, the session checks them on each message.
+`heartbeat: off` turns off the timers. The session still answers and checks messages.
+
+If you do not set the CompIDs, sparring takes them from the first message of the client. The TargetCompID of the client becomes the SenderCompID of sparring, and the opposite. After that, the session checks them on each message.
 
 ### Each connection is a new session
 
@@ -228,6 +247,7 @@ Then sparring does only what the actions say. It sends no answers, it checks onl
 | Logon, Heartbeat, TestRequest and Logout from the client | the session takes them, and answers Logon, TestRequest and Logout | the actions get them, like all other messages |
 | A Heartbeat while a `recv` waits for an order | the session takes it, and the `recv` continues to wait | the `recv` fails with a mismatch |
 | A message before the client closes, in `expect_close` | the session takes Logon, Heartbeat, TestRequest and Logout | each message fails `expect_close` |
+| Heartbeats and silent clients | the session sends heartbeats and test requests, and fails a silent client | no timers |
 | Session traffic in the report | the messages that the session handled | none. A session message after the last action gives a warning |
 
 With `session: none`, the scenario must do the session work:
@@ -259,8 +279,7 @@ The full example is [`examples/fix44_scripted_session/scenario.yaml`](../example
 
 ## Not yet
 
-These items come in 0.2.0:
+sparring does not support these items yet:
 
-- Repeating groups in scenarios. sparring decodes received messages with groups correctly, but a group field in a scenario is an error for now.
-- Heartbeats that sparring sends on a timer.
+- Repeating groups in scenarios. sparring decodes received messages with groups correctly, but a group field in a scenario is an error.
 - ResendRequest, SequenceReset and sequence gaps.

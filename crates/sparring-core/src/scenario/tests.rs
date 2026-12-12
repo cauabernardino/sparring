@@ -526,13 +526,13 @@ actions:
     assert_eq!(
         errors,
         [
-            "5:3: 'heartbeat' is available from 0.2.0",
+            "5:14: 'heartbeat' must be on or off, found 'auto'",
             "6:3: unknown session key 'sender'",
             "10:7: unknown field 'ClOrdId', did you mean 'ClOrdID'?",
             "11:22: invalid regex: regex parse error:\n    (\n    ^\nerror: unclosed group",
             "12:19: unknown matcher 'gt'",
             "13:11: Text (58) needs a value; write '{ absent }' to expect it missing",
-            "14:7: repeating groups are available from 0.2.0",
+            "14:7: repeating groups are not supported yet",
             "16:14: unknown field 'Prise' in '{{order.Prise}}', did you mean 'Price'?",
             "19:13: unknown message type 'NewOrderSingel', did you mean 'NewOrderSingle'?",
             "20:11: recv of raw message 'garbled' is not supported with protocol fix44; describe it by fields",
@@ -652,5 +652,38 @@ actions:
             "5:12: message 'garbled' is sent byte for byte, so its '{{' is never filled; write it as a field map to use templates",
             "4:38: no earlier recv captures a message 'as: order'",
         ]
+    );
+}
+
+#[test]
+fn heartbeat_is_on_unless_turned_off() {
+    let heartbeat = |session: &str| {
+        let scenario = load(&format!(
+            "protocol: fix44\n{session}\nactions:\n  - recv: Logon\n"
+        ));
+        match &scenario.protocol {
+            Protocol::Fix(fix) => fix.session.as_ref().map(|session| session.heartbeat),
+            Protocol::Raw => panic!("not FIX"),
+        }
+    };
+    assert_eq!(heartbeat("session: {}"), Some(Heartbeat::On));
+    assert_eq!(heartbeat("session: { heartbeat: on }"), Some(Heartbeat::On));
+    assert_eq!(
+        heartbeat("session: { heartbeat: true }"),
+        Some(Heartbeat::On)
+    );
+    assert_eq!(
+        heartbeat("session: { heartbeat: off }"),
+        Some(Heartbeat::Off)
+    );
+    assert_eq!(
+        heartbeat("session: { heartbeat: false }"),
+        Some(Heartbeat::Off)
+    );
+
+    let errors = errors("protocol: fix44\nsession: { heartbeat: 1 }\nactions:\n  - recv: Logon\n");
+    assert_eq!(
+        errors,
+        ["2:23: 'heartbeat' must be on or off, found a number"]
     );
 }
