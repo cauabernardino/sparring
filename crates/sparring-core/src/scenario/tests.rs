@@ -1,5 +1,5 @@
 use super::*;
-use crate::fix::spec::Rule;
+use crate::fix::spec::{Expect, Matcher, Value};
 
 fn load(yaml: &str) -> Scenario {
     Scenario::from_yaml(yaml).unwrap_or_else(|err| panic!("{err}"))
@@ -85,10 +85,10 @@ actions: [send: binary, send: text]
 "#,
     );
     let raw = |action: &Action| match action {
-        Action::Send(Message {
-            body: MessageBody::Raw(bytes),
+        Action::Send {
+            body: SendBody::Raw(bytes),
             ..
-        }) => bytes.clone(),
+        } => bytes.clone(),
         other => panic!("{other} is not a raw send"),
     };
     assert_eq!(raw(&scenario.actions[0])[..], [0x00, 0x7F, 0x80, 0xFF]);
@@ -395,31 +395,53 @@ actions:
   - expect_close
 "#;
 
-fn fix_spec(action: &Action) -> &FixSpec {
-    match action {
-        Action::Send(message) | Action::Recv { message, .. } => match &message.body {
-            MessageBody::Fix(spec) => spec,
-            MessageBody::Raw(_) => panic!("{action} is raw"),
-        },
-        _ => panic!("{action} has no message"),
-    }
+/// A FIX `recv` as `(tag, expectation)`.
+fn expects(action: &Action) -> (&Expected, Vec<(u32, String)>) {
+    let Action::Recv {
+        body: RecvBody::Fix(expected),
+        ..
+    } = action
+    else {
+        panic!("{action} is not a FIX recv");
+    };
+    let fields = expected
+        .fields
+        .iter()
+        .map(|(tag, expect)| {
+            let shown = match expect {
+                Expect::Equals(value) => format!("= {value}"),
+                Expect::Matching(Matcher::Regex(regex)) => format!("regex {regex}"),
+                Expect::Matching(Matcher::OneOf(values)) => format!("one of {values:?}"),
+                Expect::Matching(Matcher::Present) => "present".to_owned(),
+                Expect::Matching(Matcher::Absent) => "absent".to_owned(),
+            };
+            (*tag, shown)
+        })
+        .collect();
+    (expected, fields)
 }
 
-fn rules(spec: &FixSpec) -> Vec<(u32, String)> {
-    spec.fields
+/// A FIX `send` as `(tag, value)`.
+fn sends(action: &Action) -> (&Outgoing, Vec<(u32, String)>) {
+    let Action::Send {
+        body: SendBody::Fix(outgoing),
+        ..
+    } = action
+    else {
+        panic!("{action} is not a FIX send");
+    };
+    let fields = outgoing
+        .fields
         .iter()
-        .map(|field| {
-            let rule = match &field.rule {
-                Rule::Value(value) => format!("= {value}"),
-                Rule::Template(parts) => format!("template {parts:?}"),
-                Rule::Regex(regex) => format!("regex {regex}"),
-                Rule::OneOf(values) => format!("one of {values:?}"),
-                Rule::Present => "present".to_owned(),
-                Rule::Absent => "absent".to_owned(),
+        .map(|(tag, value)| {
+            let shown = match value {
+                Value::Text(text) => format!("= {text}"),
+                Value::Template(parts) => format!("template {parts:?}"),
             };
-            (field.tag, rule)
+            (*tag, shown)
         })
-        .collect()
+        .collect();
+    (outgoing, fields)
 }
 
 #[test]
@@ -443,10 +465,10 @@ fn loads_a_fix_scenario() {
         Protocol::Fix(fix) if fix.version == FixVersion::Fix44 && fix.session.is_some()
     ));
 
-    let order = fix_spec(&scenario.actions[1]);
+    let (order, fields) = expects(&scenario.actions[1]);
     assert_eq!(order.msg_type, "D");
     assert_eq!(
-        rules(order),
+        fields,
         [
             (11, r"regex ^ORD-\d+$".to_owned()),
             (54, r#"one of ["1", "2"]"#.to_owned()),
@@ -456,10 +478,10 @@ fn loads_a_fix_scenario() {
         ]
     );
 
-    let ack = fix_spec(&scenario.actions[2]);
-    assert_eq!(ack.name, "ExecutionReport");
+    let (ack, fields) = sends(&scenario.actions[2]);
+    assert_eq!(ack.msg_type, "8");
     assert_eq!(
-        rules(ack),
+        fields,
         [
             (37, "= EX-1".to_owned()),
             (150, "= 0".to_owned()),
@@ -555,12 +577,10 @@ actions:
             "<inline>:9:9: tag 5001 is not part of NewOrderSingle in the dictionary",
         ]
     );
-    let custom = fix_spec(&scenario.actions[1]);
-    assert_eq!(
-        (custom.name.as_str(), custom.msg_type.as_str()),
-        ("U5", "U5")
-    );
-    assert_eq!(rules(custom), [(5002, "= x".to_owned())]);
+    assert_eq!(scenario.actions[1].to_string(), "send 'U5'");
+    let (custom, fields) = sends(&scenario.actions[1]);
+    assert_eq!(custom.msg_type, "U5");
+    assert_eq!(fields, [(5002, "= x".to_owned())]);
 }
 
 #[test]
@@ -575,7 +595,7 @@ actions:
 "#,
     );
     assert_eq!(
-        rules(fix_spec(&scenario.actions[1])),
+        sends(&scenario.actions[1]).1,
         [(
             17,
             r#"template [Text("EX-"), Captured { capture: "order", tag: 11 }, Text("-"), Captured { capture: "order", tag: 38 }]"#
@@ -610,4 +630,27 @@ fn dictionary_files_are_relative_to_the_scenario() {
         (Some(2), Some(13))
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn misuse_in_a_shared_message_is_reported_once() {
+    assert_eq!(
+        errors(
+            r#"
+protocol: fix44
+messages:
+  ack: { ExecutionReport: { ClOrdID: "{{order.ClOrdID}}" } }
+  garbled: "8=FIX.4.4\x0135={{order.MsgType}}\x01"
+actions:
+  - send: ack
+  - send: ack
+  - recv: NewOrderSingle
+    as: order
+"#
+        ),
+        [
+            "5:12: message 'garbled' is sent byte for byte, so its '{{' is never filled; write it as a field map to use templates",
+            "4:38: no earlier recv captures a message 'as: order'",
+        ]
+    );
 }

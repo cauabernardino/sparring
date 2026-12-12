@@ -1,80 +1,74 @@
-//! Matching a received FIX message against what a `recv` expects (spec §5).
+//! Matching a received FIX message against what a `recv` expects.
 
 use crate::fix::{
     codec::FixMessage,
     dictionary::Dictionary,
     session::type_label,
-    spec::{FixSpec, Rule},
+    spec::{Expect, Expected, Matcher},
 };
 
-/// `None` when `message` matches `spec`; otherwise every failing field, then
-/// the message as received.
+/// `None` when `message` matches; otherwise every failing field, then the
+/// message as received.
 pub(crate) fn mismatch(
-    spec: &FixSpec,
+    expected: &Expected,
     message: &FixMessage,
     dictionary: &Dictionary,
 ) -> Option<String> {
     let msg_type = String::from_utf8_lossy(message.msg_type().unwrap_or_default());
-    if msg_type != spec.msg_type {
+    if msg_type != expected.msg_type {
         return Some(format!(
             "expected {} ({}), got {}\n  received: {message}",
-            spec.name,
-            spec.msg_type,
+            expected.name,
+            expected.msg_type,
             type_label(dictionary, &msg_type)
         ));
     }
 
     let mut failures = Vec::new();
-    for field in &spec.fields {
-        let got = message.get(field.tag);
-        let matches = match (&field.rule, got) {
-            (Rule::Absent, got) => got.is_none(),
+    for (tag, expect) in &expected.fields {
+        let got = message.get(*tag);
+        let matches = match (expect, got) {
+            (Expect::Matching(Matcher::Absent), got) => got.is_none(),
             (_, None) => false,
-            (Rule::Value(value), Some(got)) => got == value.as_bytes(),
-            (Rule::OneOf(values), Some(got)) => values.iter().any(|value| got == value.as_bytes()),
-            (Rule::Regex(regex), Some(got)) => {
+            (Expect::Equals(value), Some(got)) => got == value.as_bytes(),
+            (Expect::Matching(Matcher::OneOf(values)), Some(got)) => {
+                values.iter().any(|value| got == value.as_bytes())
+            }
+            (Expect::Matching(Matcher::Regex(regex)), Some(got)) => {
                 std::str::from_utf8(got).is_ok_and(|got| regex.is_match(got))
             }
-            (Rule::Present, Some(_)) => true,
-            // Rejected when loading: templates only work in `send`.
-            (Rule::Template(_), Some(_)) => true,
+            (Expect::Matching(Matcher::Present), Some(_)) => true,
         };
         if matches {
             continue;
         }
 
-        let show = |value: &[u8]| shown(dictionary, field.tag, value);
-        let expected = match &field.rule {
-            Rule::Value(value) => show(value.as_bytes()),
-            Rule::OneOf(values) => format!(
-                "one of {}",
-                values
-                    .iter()
-                    .map(|value| show(value.as_bytes()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Rule::Regex(regex) => format!("to match /{regex}/"),
-            Rule::Present => "present".to_owned(),
-            Rule::Absent => "absent".to_owned(),
-            Rule::Template(_) => "a templated value".to_owned(),
+        let show = |value: &[u8]| shown(dictionary, *tag, value);
+        let wanted = match expect {
+            Expect::Equals(value) => show(value.as_bytes()),
+            Expect::Matching(Matcher::OneOf(values)) => {
+                let values: Vec<String> = values.iter().map(|v| show(v.as_bytes())).collect();
+                format!("one of {}", values.join(", "))
+            }
+            Expect::Matching(Matcher::Regex(regex)) => format!("to match /{regex}/"),
+            Expect::Matching(Matcher::Present) => "present".to_owned(),
+            Expect::Matching(Matcher::Absent) => "absent".to_owned(),
         };
         let got = match got {
             Some(value) => format!("got {}", show(value)),
             None => "missing".to_owned(),
         };
-        let name = match dictionary.field_by_tag(field.tag) {
-            Some(known) => format!("{} ({})", known.name, field.tag),
-            None => format!("tag {}", field.tag),
-        };
-        failures.push(format!("  {name}: expected {expected}; {got}"));
+        failures.push(format!(
+            "  {}: expected {wanted}; {got}",
+            dictionary.field_label(*tag)
+        ));
     }
 
     (!failures.is_empty()).then(|| {
         format!(
             "{} ({}) did not match:\n{}\n  received: {message}",
-            spec.name,
-            spec.msg_type,
+            expected.name,
+            expected.msg_type,
             failures.join("\n")
         )
     })

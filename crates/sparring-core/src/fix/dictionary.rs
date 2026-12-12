@@ -16,7 +16,7 @@ use crate::scenario::Diagnostic;
 /// Errors listed per dictionary before the rest are dropped.
 const MAX_ERRORS: usize = 20;
 
-/// FIX versions sparring speaks (spec §2).
+/// FIX versions sparring speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FixVersion {
     Fix42,
@@ -191,6 +191,14 @@ impl Dictionary {
             Placement::Group
         } else {
             Placement::Unlisted
+        }
+    }
+
+    /// `Side (54)`, or `tag 5001` for fields the dictionary lacks.
+    pub(crate) fn field_label(&self, tag: u32) -> String {
+        match self.field_by_tag(tag) {
+            Some(field) => format!("{} ({tag})", field.name),
+            None => format!("tag {tag}"),
         }
     }
 
@@ -436,10 +444,14 @@ impl<'a, 'input> Loader<'a, 'input> {
         value
     }
 
+    /// Reports a problem once: a broken component is expanded for every
+    /// message that uses it.
     fn error(&mut self, node: Node<'a, 'input>, message: impl Into<String>) {
         let pos = self.document.text_pos_at(node.range().start);
-        self.errors
-            .push(diagnostic(Some((pos.row, pos.col)), message));
+        let diagnostic = diagnostic(Some((pos.row, pos.col)), message);
+        if !self.errors.contains(&diagnostic) {
+            self.errors.push(diagnostic);
+        }
     }
 
     fn finish_err(mut self) -> DictionaryError {

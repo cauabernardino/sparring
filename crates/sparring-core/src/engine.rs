@@ -24,7 +24,7 @@ use crate::{
         ActionKind, ActionResult, ConnectionResult, Detail, DetailKind, RunOutcome, Status, Warning,
     },
     run::RunEnd,
-    scenario::{Action, Message, MessageBody, Protocol, Scenario},
+    scenario::{Action, Protocol, RecvBody, Scenario, SendBody},
 };
 
 /// Most leftover bytes read when checking for data nothing expected.
@@ -68,10 +68,12 @@ pub(crate) async fn play(
     let mut connection = Connection {
         stream,
         buffer: BytesMut::with_capacity(8 * 1024),
-        fix: match &scenario.protocol {
-            Protocol::Raw => None,
-            Protocol::Fix(setup) => Some(fix::FixConnection::new(setup, run_started)),
-        },
+    };
+    // Kept outside the action futures: a run that ends mid-action drops the
+    // future, and the session traffic must survive it for the report.
+    let mut fix = match &scenario.protocol {
+        Protocol::Raw => None,
+        Protocol::Fix(setup) => Some(fix::FixConnection::new(setup, run_started)),
     };
     let mut results = Vec::with_capacity(scenario.actions.len());
     let mut skip_reason = None;
@@ -83,7 +85,7 @@ pub(crate) async fn play(
         let outcome = tokio::select! {
             biased;
             outcome = end.wait() => interrupted(outcome, action),
-            outcome = connection.perform(action) => outcome,
+            outcome = connection.perform(action, fix.as_mut()) => outcome,
         };
         debug!("{label}: {action} {}", outcome.status.as_str());
         results.push(result(
@@ -138,9 +140,11 @@ pub(crate) async fn play(
 
     let mut warnings = Vec::new();
     if skip_reason.is_none() && !client_closed {
-        if let Some(warning) = connection.leftover(&label) {
-            warnings.push(warning);
-        }
+        let leftover = match fix.as_mut() {
+            Some(fix) => connection.leftover_fix(fix, &label),
+            None => connection.leftover(&label),
+        };
+        warnings.extend(leftover);
     }
     if !client_closed {
         connection.close().await;
@@ -152,8 +156,7 @@ pub(crate) async fn play(
         peer,
         actions: results,
         warnings,
-        session: connection
-            .fix
+        session: fix
             .map(fix::FixConnection::into_session_log)
             .unwrap_or_default(),
     }
@@ -180,8 +183,8 @@ fn result(
     duration: Duration,
 ) -> ActionResult {
     let (kind, message) = match action {
-        Action::Send(message) => (ActionKind::Send, Some(message.name.clone())),
-        Action::Recv { message, .. } => (ActionKind::Recv, Some(message.name.clone())),
+        Action::Send { name, .. } => (ActionKind::Send, Some(name.clone())),
+        Action::Recv { name, .. } => (ActionKind::Recv, Some(name.clone())),
         Action::Pause(_) => (ActionKind::Pause, None),
         Action::Close => (ActionKind::Close, None),
         Action::ExpectClose { .. } => (ActionKind::ExpectClose, None),
@@ -201,33 +204,32 @@ struct Connection {
     stream: TcpStream,
     /// Bytes received and not yet consumed by an action.
     buffer: BytesMut,
-    /// Session, captures and codec of a FIX scenario.
-    fix: Option<fix::FixConnection>,
 }
 
 impl Connection {
-    async fn perform(&mut self, action: &Action) -> Outcome {
-        // Taken out for the action so FIX code can borrow it next to `self`.
-        let mut fix = self.fix.take();
-        let outcome = match (action, fix.as_mut()) {
-            (Action::Send(message), fix) => match (&message.body, fix) {
-                (MessageBody::Raw(bytes), _) => self.send(bytes).await,
-                (MessageBody::Fix(spec), Some(fix)) => self.send_fix(fix, spec).await,
-                (MessageBody::Fix(_), None) => not_fix(message),
+    /// Performs one action; `fix` is the FIX state when the scenario has one.
+    async fn perform(&mut self, action: &Action, fix: Option<&mut fix::FixConnection>) -> Outcome {
+        match (action, fix) {
+            (Action::Send { body, .. }, fix) => match (body, fix) {
+                (SendBody::Raw(bytes), _) => self.send(bytes).await,
+                (SendBody::Fix(outgoing), Some(fix)) => self.send_fix(fix, outgoing).await,
+                (SendBody::Fix(_), None) => not_fix(action),
             },
             (
                 Action::Recv {
-                    message,
+                    body,
                     timeout,
                     capture,
+                    ..
                 },
                 fix,
-            ) => match (&message.body, fix) {
-                (MessageBody::Raw(bytes), _) => self.recv(bytes, *timeout).await,
-                (MessageBody::Fix(spec), Some(fix)) => {
-                    self.recv_fix(fix, spec, *timeout, capture.as_deref()).await
+            ) => match (body, fix) {
+                (RecvBody::Raw(bytes), _) => self.recv(bytes, *timeout).await,
+                (RecvBody::Fix(expected), Some(fix)) => {
+                    self.recv_fix(fix, expected, *timeout, capture.as_deref())
+                        .await
                 }
-                (MessageBody::Fix(_), None) => not_fix(message),
+                (RecvBody::Fix(_), None) => not_fix(action),
             },
             (Action::Pause(duration), _) => {
                 time::sleep(*duration).await;
@@ -239,9 +241,7 @@ impl Connection {
                 self.expect_close_fix(fix, *timeout).await
             }
             (Action::ExpectClose { timeout }, None) => self.expect_close(*timeout).await,
-        };
-        self.fix = fix;
-        outcome
+        }
     }
 
     async fn send(&mut self, bytes: &[u8]) -> Outcome {
@@ -410,11 +410,11 @@ impl Connection {
 }
 
 /// A FIX message in a raw scenario: loading never builds one.
-fn not_fix(message: &Message) -> Outcome {
+fn not_fix(action: &Action) -> Outcome {
     Outcome::with(
         Status::Error,
         DetailKind::Io,
-        format!("message '{}' needs a FIX protocol", message.name),
+        format!("{action} needs a FIX protocol"),
     )
 }
 

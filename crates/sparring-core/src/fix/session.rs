@@ -1,4 +1,4 @@
-//! The minimal FIX session of 0.1.0 (spec §6): header checks on what the
+//! The minimal FIX session of 0.1.0: header checks on what the
 //! client sends, answers to logon, logout, heartbeats and test requests, and
 //! header stamping on what sparring sends.
 
@@ -121,7 +121,7 @@ impl Session {
                 .map(|value| (tag, Bytes::copy_from_slice(value)))
         };
         match message.msg_type()? {
-            b"A" => {
+            msg_type if msg_type == LOGON.as_bytes() => {
                 let mut body = vec![(ENCRYPT_METHOD, Bytes::from_static(b"0"))];
                 body.extend(echo(HEART_BT_INT));
                 if message.get(RESET_SEQ_NUM_FLAG) == Some(b"Y") {
@@ -135,8 +135,10 @@ impl Session {
                 }
                 Some((LOGON, body))
             }
-            b"1" => Some((HEARTBEAT, echo(TEST_REQ_ID).into_iter().collect())),
-            b"5" => Some((LOGOUT, Vec::new())),
+            msg_type if msg_type == TEST_REQUEST.as_bytes() => {
+                Some((HEARTBEAT, echo(TEST_REQ_ID).into_iter().collect()))
+            }
+            msg_type if msg_type == LOGOUT.as_bytes() => Some((LOGOUT, Vec::new())),
             _ => None,
         }
     }
@@ -211,7 +213,9 @@ fn check_comp_id(
     name: &str,
     expected: &mut Option<String>,
 ) -> Result<(), String> {
-    let got = text(message.get(tag).unwrap_or_default());
+    let Some(got) = message.get(tag).map(text) else {
+        return Err(format!("{name} ({tag}) is missing"));
+    };
     match expected {
         Some(expected) if *expected != got => Err(format!("{name} {got}, expected {expected}")),
         Some(_) => Ok(()),

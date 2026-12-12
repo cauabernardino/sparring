@@ -1,5 +1,5 @@
 //! The FIX parts of a scenario: dictionary, session and messages written as
-//! field maps (local/specs/fix.md §3–§8).
+//! field maps.
 
 use std::path::PathBuf;
 
@@ -8,7 +8,7 @@ use regex::Regex;
 use super::*;
 use crate::fix::{
     dictionary::{Field, Placement},
-    spec::{FieldSpec, Part, Rule},
+    spec::{FieldSpec, Matcher, Part, Rule},
 };
 
 const SESSION_KEYS: &[&str] = &["sender_comp_id", "target_comp_id"];
@@ -146,7 +146,7 @@ impl Parser<'_> {
     }
 
     /// A message written as `{ <MessageType>: { <Field>: <value or matcher> } }`.
-    pub(super) fn field_map(&mut self, node: &MarkedYaml) -> Option<Parsed> {
+    pub(super) fn field_map(&mut self, node: &MarkedYaml) -> Option<Arc<FixSpec>> {
         let dictionary = match &self.protocol {
             Some(Protocol::Fix(fix)) => Arc::clone(&fix.dictionary),
             Some(Protocol::Raw) => {
@@ -186,9 +186,7 @@ impl Parser<'_> {
             (type_text.clone(), type_text.clone(), None)
         } else {
             let known: Vec<&str> = dictionary.message_names().collect();
-            let hint = suggestion(&type_text, &known)
-                .map(|s| format!(", did you mean '{s}'?"))
-                .unwrap_or_default();
+            let hint = did_you_mean(&type_text, &known);
             self.error(
                 type_key,
                 format!("unknown message type '{type_text}'{hint}"),
@@ -196,11 +194,6 @@ impl Parser<'_> {
             return None;
         };
 
-        let mut parsed = Parsed {
-            body: MessageBody::Raw(Bytes::new()),
-            matchers: Vec::new(),
-            templates: Vec::new(),
-        };
         let mut specs = Vec::new();
         let field_nodes = match &fields.data {
             YamlData::Value(Scalar::Null) => None,
@@ -236,34 +229,33 @@ impl Parser<'_> {
                     }
                 }
             }
-            if let Some(rule) = self.rule(value, field, &label, &dictionary, &mut parsed) {
-                specs.push(FieldSpec { tag, rule });
+            if let Some(rule) = self.rule(value, field, &label, &dictionary) {
+                specs.push(FieldSpec {
+                    tag,
+                    rule,
+                    at: position(value),
+                });
             }
         }
 
-        parsed.body = MessageBody::Fix(Arc::new(FixSpec {
+        Some(Arc::new(FixSpec {
             name,
             msg_type,
             fields: specs,
-        }));
-        Some(parsed)
+        }))
     }
 
     /// A message type named on its own (`recv: Logout`), with no fields listed.
-    pub(super) fn bare_message_type(&self, name: &str) -> Option<Parsed> {
+    pub(super) fn bare_message_type(&self, name: &str) -> Option<Arc<FixSpec>> {
         let Some(Protocol::Fix(fix)) = &self.protocol else {
             return None;
         };
         let message = fix.dictionary.message(name)?;
-        Some(Parsed {
-            body: MessageBody::Fix(Arc::new(FixSpec {
-                name: message.name.clone(),
-                msg_type: message.msg_type.clone(),
-                fields: Vec::new(),
-            })),
-            matchers: Vec::new(),
-            templates: Vec::new(),
-        })
+        Some(Arc::new(FixSpec {
+            name: message.name.clone(),
+            msg_type: message.msg_type.clone(),
+            fields: Vec::new(),
+        }))
     }
 
     /// A field written by dictionary name or tag number.
@@ -280,9 +272,7 @@ impl Parser<'_> {
             return Some((field.tag, Some(field)));
         }
         let known: Vec<&str> = dictionary.field_names().collect();
-        let hint = suggestion(&text, &known)
-            .map(|s| format!(", did you mean '{s}'?"))
-            .unwrap_or_default();
+        let hint = did_you_mean(&text, &known);
         self.error(key, format!("unknown field '{text}'{hint}"));
         None
     }
@@ -293,14 +283,9 @@ impl Parser<'_> {
         field: Option<&Field>,
         label: &str,
         dictionary: &Dictionary,
-        parsed: &mut Parsed,
     ) -> Option<Rule> {
         match &node.data {
-            YamlData::Mapping(_) => {
-                let rule = self.matcher(node, field)?;
-                parsed.matchers.push(position(node));
-                Some(rule)
-            }
+            YamlData::Mapping(_) => self.matcher(node, field).map(Rule::Matcher),
             YamlData::Value(Scalar::Null) => {
                 self.error(
                     node,
@@ -314,14 +299,7 @@ impl Parser<'_> {
                     return Some(Rule::Value(self.enum_value(node, field, text)));
                 }
                 match template(&text, dictionary) {
-                    Ok(parts) => {
-                        for part in &parts {
-                            if let Part::Captured { capture, .. } = part {
-                                parsed.templates.push((position(node), capture.clone()));
-                            }
-                        }
-                        Some(Rule::Template(parts))
-                    }
+                    Ok(parts) => Some(Rule::Template(parts)),
                     Err(message) => {
                         self.error(node, message);
                         None
@@ -341,7 +319,7 @@ impl Parser<'_> {
         }
     }
 
-    fn matcher(&mut self, node: &MarkedYaml, field: Option<&Field>) -> Option<Rule> {
+    fn matcher(&mut self, node: &MarkedYaml, field: Option<&Field>) -> Option<Matcher> {
         let YamlData::Mapping(map) = &node.data else {
             return None;
         };
@@ -370,7 +348,7 @@ impl Parser<'_> {
                     return None;
                 };
                 match Regex::new(pattern) {
-                    Ok(regex) => Some(Rule::Regex(regex)),
+                    Ok(regex) => Some(Matcher::Regex(regex)),
                     Err(err) => {
                         self.error(value, format!("invalid regex: {err}"));
                         None
@@ -398,7 +376,7 @@ impl Parser<'_> {
                         ),
                     }
                 }
-                Some(Rule::OneOf(values))
+                Some(Matcher::OneOf(values))
             }
             "present" | "absent" => {
                 if !matches!(value.data, YamlData::Value(Scalar::Null)) {
@@ -409,9 +387,9 @@ impl Parser<'_> {
                     return None;
                 }
                 Some(if name == "present" {
-                    Rule::Present
+                    Matcher::Present
                 } else {
-                    Rule::Absent
+                    Matcher::Absent
                 })
             }
             other => {
@@ -495,9 +473,7 @@ fn template(text: &str, dictionary: &Dictionary) -> Result<Vec<Part>, String> {
                 Some(found) => found.tag,
                 None => {
                     let known: Vec<&str> = dictionary.field_names().collect();
-                    let hint = suggestion(field, &known)
-                        .map(|s| format!(", did you mean '{s}'?"))
-                        .unwrap_or_default();
+                    let hint = did_you_mean(field, &known);
                     return Err(format!(
                         "unknown field '{field}' in '{{{{{inner}}}}}'{hint}"
                     ));

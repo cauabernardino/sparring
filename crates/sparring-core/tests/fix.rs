@@ -1,4 +1,4 @@
-//! FIX scenarios (local/specs/fix.md) against a client that speaks FIX by hand.
+//! FIX scenarios against a client that speaks FIX by hand.
 
 // Tests may unwrap: a panic is the failure report (see AGENTS.md).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -42,12 +42,16 @@ actions:
 "#;
 
 async fn start(yaml: &str) -> (Run, SocketAddr) {
+    start_with_timeout(yaml, Duration::from_secs(5)).await
+}
+
+async fn start_with_timeout(yaml: &str, timeout: Duration) -> (Run, SocketAddr) {
     let scenario = Scenario::from_yaml(yaml).unwrap_or_else(|err| panic!("{err}"));
     let name = scenario.name().unwrap().to_owned();
     let run = Run::builder()
         .scenario(scenario)
         .unwrap()
-        .timeout(Duration::from_secs(5))
+        .timeout(timeout)
         .start()
         .await
         .unwrap();
@@ -576,4 +580,77 @@ actions:
     client.close().await;
     let report = run.finished().await;
     assert!(report.passed(), "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_traffic_survives_a_run_that_times_out_mid_action() {
+    let (run, address) = start_with_timeout(LOGON_THEN_ORDER, Duration::from_millis(300)).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 1, &[(108, "30")]).await;
+    client.recv().await;
+    client.send("0", 2, &[]).await;
+
+    let report = run.finished().await;
+    let traffic: Vec<(Direction, &str)> = report.scenarios[0].connections[0]
+        .session
+        .iter()
+        .map(|m| (m.direction, m.message.as_str()))
+        .collect();
+    assert_eq!(
+        traffic,
+        [(Direction::Out, "Logon"), (Direction::In, "Heartbeat")]
+    );
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_without_comp_ids_fails() {
+    let (run, address) = start(LOGON_THEN_ORDER).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    let logon = frame(
+        "FIX.4.4",
+        &[
+            (35, "A"),
+            (34, "1"),
+            (52, "20261212-10:00:00.000"),
+            (108, "30"),
+        ],
+    );
+    client.send_bytes(&logon).await;
+
+    let (kind, text) = failure(&run.finished().await);
+    assert_eq!(kind, DetailKind::Session);
+    assert!(text.starts_with("SenderCompID (49) is missing"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_messages_after_the_last_action_are_traffic_not_warnings() {
+    let yaml = r#"
+name: trailing
+protocol: fix44
+actions:
+  - recv: Logon
+  - pause: 200ms
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    let common = [(49, "CLIENT"), (56, "EXCH"), (52, "20261212-10:00:00.000")];
+    let mut both = frame(
+        "FIX.4.4",
+        &[&[(35, "A"), (34, "1")][..], &common, &[(108, "30")]].concat(),
+    );
+    both.extend(frame(
+        "FIX.4.4",
+        &[&[(35, "0"), (34, "2")][..], &common].concat(),
+    ));
+    client.send_bytes(&both).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.warnings().count(), 0, "{report}");
+    let last = report.scenarios[0].connections[0].session.last().unwrap();
+    assert_eq!(
+        (last.direction, last.message.as_str()),
+        (Direction::In, "Heartbeat")
+    );
 }

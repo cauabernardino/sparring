@@ -1,4 +1,4 @@
-//! FIX tag=value support (local/specs/fix.md).
+//! FIX tag=value support: dictionaries, codec, session and matching.
 
 pub(crate) mod codec;
 pub(crate) mod dictionary;

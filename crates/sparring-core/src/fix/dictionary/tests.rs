@@ -132,3 +132,19 @@ fn reports_malformed_xml_at_its_position() {
         ["3:1: expected 'fields' tag, not 'fix'"]
     );
 }
+
+#[test]
+fn a_broken_component_is_reported_once() {
+    let xml = "\
+<fix>
+ <messages>
+  <message name='A1' msgtype='1'><component name='Shared'/></message>
+  <message name='A2' msgtype='2'><component name='Shared'/></message>
+ </messages>
+ <components>
+  <component name='Shared'><field name='Missing'/></component>
+ </components>
+ <fields/>
+</fix>";
+    assert_eq!(errors(xml), ["7:28: unknown field 'Missing'"]);
+}

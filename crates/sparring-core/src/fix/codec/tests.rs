@@ -155,3 +155,14 @@ fn rejects_garbled_frames() {
         "BodyLength 2000000 is above the 1048576-byte limit"
     );
 }
+
+#[test]
+fn a_frame_with_broken_fields_stays_in_the_buffer() {
+    // Framing and CheckSum are fine; the tag `x` is not a number.
+    let text = "8=FIX.4.4|9=9|35=0|x=1|10=142|";
+    let mut buffer = wire(text);
+    let garbled = codec().decode(&mut buffer).expect_err("broken field");
+
+    assert_eq!(garbled.reason, "tag 'x' is not a number");
+    assert_eq!(buffer, wire(text));
+}

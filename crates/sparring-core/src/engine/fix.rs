@@ -1,5 +1,5 @@
 //! FIX actions on one connection: decoding, the session, matching, captures
-//! and templates (local/specs/fix.md).
+//! and templates.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -8,16 +8,17 @@ use tokio::time::{self, Instant};
 
 use super::{Connection, Outcome};
 use crate::{
+    bytes_fmt::hex,
     codec::Codec,
     duration::format_duration,
     fix::{
-        codec::{FixCodec, FixMessage},
+        codec::{FixCodec, FixMessage, wire_text},
         dictionary::{Dictionary, FixVersion},
         matcher::mismatch,
         session::{Session, outgoing},
-        spec::{FixSpec, Rule, fill},
+        spec::{Expected, Outgoing, Value, fill},
     },
-    report::{DetailKind, Direction, SessionMessage, Status},
+    report::{DetailKind, Direction, SessionMessage, Status, Warning},
     scenario::FixSetup,
 };
 
@@ -72,6 +73,11 @@ impl FixConnection {
         self.codec.encode(message, &mut bytes);
         bytes
     }
+
+    /// Whether the session answers messages of this type by itself.
+    fn session_handles(&self, message: &FixMessage) -> bool {
+        self.session.is_some() && Session::handles(message.msg_type().unwrap_or_default())
+    }
 }
 
 /// What the session made of a received message.
@@ -83,59 +89,60 @@ enum Received {
 }
 
 impl Connection {
-    pub(super) async fn send_fix(&mut self, fix: &mut FixConnection, spec: &FixSpec) -> Outcome {
-        let mut fields = Vec::with_capacity(spec.fields.len());
-        for field in &spec.fields {
-            let value = match &field.rule {
-                Rule::Value(value) => Bytes::copy_from_slice(value.as_bytes()),
-                Rule::Template(parts) => {
+    pub(super) async fn send_fix(
+        &mut self,
+        fix: &mut FixConnection,
+        message: &Outgoing,
+    ) -> Outcome {
+        let mut fields = Vec::with_capacity(message.fields.len());
+        for (tag, value) in &message.fields {
+            let value = match value {
+                Value::Text(text) => Bytes::copy_from_slice(text.as_bytes()),
+                Value::Template(parts) => {
                     let lookup = |capture: &str, tag| fix.captures.get(capture)?.get(tag);
                     match fill(parts, lookup) {
                         Ok(value) => Bytes::from(value),
                         Err(unfilled) => {
-                            let name = fix
-                                .dictionary
-                                .field_by_tag(unfilled.tag)
-                                .map(|field| format!("{} ({})", field.name, unfilled.tag))
-                                .unwrap_or_else(|| format!("tag {}", unfilled.tag));
                             return Outcome::with(
                                 Status::Failed,
                                 DetailKind::Template,
-                                format!("{} has no {name}", unfilled.capture),
+                                format!(
+                                    "{} has no {}",
+                                    unfilled.capture,
+                                    fix.dictionary.field_label(unfilled.tag)
+                                ),
                             );
                         }
                     }
                 }
-                // Rejected when loading: matchers only work in `recv`.
-                Rule::Regex(_) | Rule::OneOf(_) | Rule::Present | Rule::Absent => continue,
             };
-            fields.push((field.tag, value));
+            fields.push((*tag, value));
         }
         let message = outgoing(
             fix.version,
-            &spec.msg_type,
+            &message.msg_type,
             fields,
             &fix.dictionary,
             fix.session.as_mut(),
         );
-        self.write_fix(fix, &message).await
+        self.send(&fix.encode(&message)).await
     }
 
     pub(super) async fn recv_fix(
         &mut self,
         fix: &mut FixConnection,
-        spec: &FixSpec,
+        expected: &Expected,
         timeout: Duration,
         capture: Option<&str>,
     ) -> Outcome {
         let received = async {
             loop {
-                let message = match self.next_fix(fix, Some(spec)).await {
+                let message = match self.next_fix(fix, Some(expected)).await {
                     Ok(Received::Message(message)) => message,
                     Ok(Received::Handled) => continue,
                     Err(outcome) => return Err(outcome),
                 };
-                if let Some(text) = mismatch(spec, &message, &fix.dictionary) {
+                if let Some(text) = mismatch(expected, &message, &fix.dictionary) {
                     return Err(Outcome::with(Status::Failed, DetailKind::Mismatch, text));
                 }
                 return Ok(message);
@@ -150,7 +157,7 @@ impl Connection {
                     DetailKind::Timeout,
                     format!(
                         "no {} within {}{}",
-                        spec.name,
+                        expected.name,
                         format_duration(timeout),
                         self.received_so_far()
                     ),
@@ -217,13 +224,36 @@ impl Connection {
         })
     }
 
+    /// What the client sent after the last action. Session messages are
+    /// recorded as session traffic; anything else is a warning.
+    pub(super) fn leftover_fix(&mut self, fix: &mut FixConnection, label: &str) -> Option<Warning> {
+        self.read_available();
+        let mut unexpected = Vec::new();
+        while let Ok(Some(message)) = fix.codec.decode(&mut self.buffer) {
+            if fix.session_handles(&message) {
+                fix.log(Direction::In, &message, message.to_string());
+            } else {
+                unexpected.push(format!("  received: {message}"));
+            }
+        }
+        if !self.buffer.is_empty() {
+            unexpected.push(format!("  received: {}", hex(&self.buffer)));
+        }
+        (!unexpected.is_empty()).then(|| {
+            Warning::with_detail(
+                format!("{label}: unexpected data after last action"),
+                unexpected.join("\n"),
+            )
+        })
+    }
+
     /// The next message from the client after the session's header checks.
     /// Session messages are answered here unless `expected` is a `recv` for
     /// that very type.
     async fn next_fix(
         &mut self,
         fix: &mut FixConnection,
-        expected: Option<&FixSpec>,
+        expected: Option<&Expected>,
     ) -> Result<Received, Outcome> {
         let message = loop {
             match fix.codec.decode(&mut self.buffer) {
@@ -250,7 +280,7 @@ impl Connection {
             ));
         }
         let msg_type = message.msg_type().unwrap_or_default();
-        let asked_for = expected.is_some_and(|spec| spec.msg_type.as_bytes() == msg_type);
+        let asked_for = expected.is_some_and(|expected| expected.msg_type.as_bytes() == msg_type);
         if !Session::handles(msg_type) || asked_for {
             return Ok(Received::Message(message));
         }
@@ -278,12 +308,7 @@ impl Connection {
             fix.session.as_mut(),
         );
         let bytes = fix.encode(&message);
-        let text = String::from_utf8_lossy(&bytes).replace('\x01', "|");
-        fix.log(Direction::Out, &message, text);
+        fix.log(Direction::Out, &message, wire_text(&bytes));
         self.send(&bytes).await
-    }
-
-    async fn write_fix(&mut self, fix: &FixConnection, message: &FixMessage) -> Outcome {
-        self.send(&fix.encode(message)).await
     }
 }

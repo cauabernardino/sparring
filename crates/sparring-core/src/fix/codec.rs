@@ -7,7 +7,7 @@
 
 use std::{fmt, sync::Arc};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::codec::{Codec, Garbled};
 use crate::fix::dictionary::{Dictionary, Member};
@@ -75,11 +75,15 @@ impl FixMessage {
 impl fmt::Display for FixMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for field in &self.fields {
-            let value = String::from_utf8_lossy(&field.value).replace('\x01', "|");
-            write!(f, "{}={value}|", field.tag)?;
+            write!(f, "{}={}|", field.tag, wire_text(&field.value))?;
         }
         Ok(())
     }
+}
+
+/// FIX bytes as readable text, `|` standing for SOH.
+pub(crate) fn wire_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\x01', "|")
 }
 
 pub(crate) struct FixCodec {
@@ -170,8 +174,10 @@ impl Codec for FixCodec {
         let Some(length) = frame_length(buffer)? else {
             return Ok(None);
         };
-        let frame = buffer.split_to(length);
-        let mut fields = self.fields(&frame)?;
+        // Parsed before it leaves the buffer, so a garbled frame stays there
+        // for the failure report.
+        let mut fields = self.fields(&buffer[..length])?;
+        buffer.advance(length);
         self.mark_groups(&mut fields);
         Ok(Some(FixMessage { fields }))
     }
