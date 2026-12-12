@@ -1,6 +1,6 @@
 # Development
 
-Everything runs from the repository root unless a step says otherwise.
+Run all commands from the repository root, unless a step tells you differently.
 
 ## Prerequisites
 
@@ -67,10 +67,10 @@ python3 examples/multi/client.py                   # 3 clients: the run passes (
 python3 examples/multi/client.py -n 4 --wrong 2    # wrong key + an extra client: it fails (exit 1)
 ```
 
-Or let `examples/run_example multi -n 4 --wrong 2` do both steps. [`examples/README.md`](examples/README.md) lists every example.
+Or use `examples/run_example multi -n 4 --wrong 2` to do the two steps. [`examples/README.md`](examples/README.md) lists all the examples.
 
-- `-v` / `-vv` log every action / every byte.
-- Ctrl-C (or SIGTERM) stops the run and still prints the report and writes `--report`.
+- `-v` logs each action. `-vv` also logs each byte.
+- Ctrl-C (or SIGTERM) stops the run. sparring still prints the report and writes the `--report` file.
 - Exit codes: `0` passed, `1` failed, `2` bad input (invalid scenario, bad flag, port in use).
 
 Tests:
@@ -100,7 +100,7 @@ uv run python
 >>> print(run.report)
 ```
 
-`uv sync` rebuilds the extension whenever Rust code in `sparring-py` or `sparring-core` changes (`tool.uv.cache-keys` in `pyproject.toml`).
+`uv sync` builds the extension again when the Rust code in `sparring-py` or `sparring-core` changes (`tool.uv.cache-keys` in `pyproject.toml`).
 
 Tests and types:
 
@@ -113,49 +113,49 @@ make py PYTHON=3.15           # from the repo root: the suite on another Python 
 ## Writing tests
 
 - **Scenario parsing**: unit tests in `crates/sparring-core/src/scenario/tests.rs`, asserting exact `line:column: message` diagnostics.
-- **Run behaviour**: `crates/sparring-core/tests/run.rs`, one test per rule, with real TCP clients. Prefer pauses and timeouts in the hundreds of milliseconds and a short run timeout, so failures stay fast. Use `#[tokio::test(flavor = "multi_thread")]`.
+- **Run behaviour**: `crates/sparring-core/tests/run.rs`, one test for each rule, with real TCP clients. Keep pauses and timeouts at a few hundred milliseconds, and keep the run timeout short, so that failures stay fast. Use `#[tokio::test(flavor = "multi_thread")]`.
 - **CLI**: `crates/sparring/tests/cli.rs` spawns the built binary.
-- **Python**: `crates/sparring-py/tests/`, plain pytest; async tests use `asyncio.run`, no plugin.
-- Timing-sensitive tests should pass repeatedly: run a suite in a loop before pushing when you touch the engine.
+- **Python**: `crates/sparring-py/tests/`, plain pytest. Async tests use `asyncio.run`, with no plugin.
+- Tests that depend on time must pass each time. When you change the engine, run the suite in a loop before you push.
 
 ## Coding rules
 
-The rules in [`AGENTS.md`](AGENTS.md) apply to everyone. In short:
+The rules in [`AGENTS.md`](AGENTS.md) apply to all contributors. In summary:
 
-- **Rust**: no `unwrap()` / `expect()` outside tests (clippy denies them), `thiserror` for library errors.
-- **Python**: fully typed, passing `ty check`; the binding stays thin, the API lives in Python.
-- Use the words from [`GLOSSARY.md`](GLOSSARY.md); record hard-to-reverse decisions as ADRs in `docs/adr/`.
+- **Rust**: no `unwrap()` or `expect()` outside tests (clippy denies them). Use `thiserror` for library errors.
+- **Python**: all code has types and passes `ty check`. Keep the binding thin, and put the API in Python.
+- Use the words from [`GLOSSARY.md`](GLOSSARY.md). Record decisions that are hard to reverse as ADRs in `docs/adr/`.
 - Never commit personal data (emails, home paths) or anything under `local/`.
 
 ## Workflow
 
-- `main` is protected: every change goes through a pull request, and `check (ubuntu-latest)` must pass. The macOS job and the Python 3.12 / 3.15 jobs run too but don't block.
+- `main` is protected. Each change goes through a pull request, and `check (ubuntu-latest)` must pass. The macOS job and the Python 3.12 and 3.15 jobs also run, but they do not block a merge.
 - Commits: a meaningful title and a short explanatory body.
-- Python: 3.12 is the oldest supported version (one abi3 wheel per platform covers 3.12 and newer); CI also tests 3.15, the newest. `requires-python` has no upper cap, on purpose: caps break installs and resolvers on new Pythons.
-- Versions: `0.0.x` is the alpha (raw bytes only); `0.1.0` ships with FIX support. All crates and the Python package share the workspace version in `Cargo.toml`.
-- Releases: see below.
+- Python: 3.12 is the oldest supported version. One abi3 wheel for each platform covers 3.12 and newer. CI also tests 3.15, the newest. `requires-python` has no upper limit, on purpose, because a limit breaks installs and resolvers on new Python versions.
+- Versions: `0.0.x` is the alpha, with raw bytes only. `0.1.0` adds FIX support. All crates and the Python package use the workspace version in `Cargo.toml`.
+- Releases: see the next section.
 
 ## Releasing
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes every package at that version:
+When you push a tag `vX.Y.Z`, `.github/workflows/release.yml` publishes all packages at that version:
 
-1. checks the tag matches the workspace version in `Cargo.toml`;
-2. builds abi3 wheels (Linux and macOS, x86_64 and aarch64) and the sdist;
-3. once every build has passed, uploads them to PyPI and publishes `sparring-core`, then `sparring`, to crates.io. Versions already on either registry are skipped, so a failed run can be re-run;
-4. creates the GitHub release with generated notes.
+1. It checks that the tag agrees with the workspace version in `Cargo.toml`.
+2. It builds abi3 wheels (Linux and macOS, x86_64 and aarch64) and the sdist.
+3. When all builds pass, it uploads them to PyPI. Then it publishes `sparring-core` and `sparring` to crates.io, in that order. It skips versions that are already on a registry, so you can run a failed workflow again.
+4. It creates the GitHub release with generated notes.
 
-Both registries use trusted publishing (OIDC): there are no tokens in the repository's secrets. Linux wheels are manylinux only, so Alpine (musl) users build from the sdist, which needs Rust.
+The two registries use trusted publishing (OIDC). There are no tokens in the repository secrets. The Linux wheels are manylinux only. Alpine (musl) users build from the sdist, which needs Rust.
 
 ### One-time setup, before the first release
 
-Do these in order; pushing a tag before step 4 fails the crates.io job.
+Do these steps in order. If you push a tag before step 4, the crates.io job fails.
 
-1. **GitHub environments**: create `pypi` and `crates-io` (Settings → Environments). In each, limit deployments to "Selected branches and tags" with the tag pattern `v*`, and add yourself as a required reviewer if you want to approve each release.
-2. **PyPI**: add a pending trusted publisher for the project `sparring`: owner `cauabernardino`, repository `sparring`, workflow `release.yml`, environment `pypi`. A pending publisher doesn't reserve the name; the first upload does.
-3. **crates.io**: trusted publishing can only be set up for a crate that exists, so publish the first version by hand, from the release commit: `cargo login`, then `cargo publish -p sparring-core && cargo publish -p sparring`.
+1. **GitHub environments**: create `pypi` and `crates-io` (Settings → Environments). In each environment, limit deployments to "Selected branches and tags" with the tag pattern `v*`. To approve each release, add yourself as a required reviewer.
+2. **PyPI**: add a pending trusted publisher for the project `sparring`: owner `cauabernardino`, repository `sparring`, workflow `release.yml`, environment `pypi`. A pending publisher does not reserve the name. The first upload reserves it.
+3. **crates.io**: you can set up trusted publishing only for a crate that exists. So publish the first version manually, from the release commit: `cargo login`, then `cargo publish -p sparring-core && cargo publish -p sparring`.
 4. **crates.io**: on each crate's settings page, add the trusted publisher: repository `cauabernardino/sparring`, workflow `release.yml`, environment `crates-io`.
 
-Then tag as below; the workflow skips the crates already published by hand.
+Then add the tag as the next section shows. The workflow skips the crates that you published manually.
 
 ### Cutting a release
 

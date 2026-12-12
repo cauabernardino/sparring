@@ -1,15 +1,26 @@
 # Examples
 
-One folder per example: `scenario.yaml` is what sparring plays, `client.py` is a client that plays against it. Run both with:
+Each example has its own folder:
+
+- `scenario.yaml` is what sparring plays.
+- `client.py` is a client that plays against it.
+
+To run the two, use `run_example`:
 
 ```console
 $ examples/run_example raw
 $ examples/run_example multi -n 4 --wrong 2      # extra arguments go to the client
 ```
 
-`run_example` builds sparring, starts it on the scenario with `-v`, runs the client and prints sparring's output, session traffic included. It exits non-zero when either side failed, and stops sparring at once if the client does. With no argument it lists the examples. `PORT` sets the port (default 6020).
+`run_example` does these steps:
 
-To run them by hand, in two terminals:
+1. It builds sparring and starts it on the scenario with `-v`.
+2. It runs the client. If the client fails, it stops sparring immediately.
+3. It prints the output of sparring, with the session traffic.
+
+It exits with a non-zero code when sparring or the client failed. Without an argument, it lists the examples. `PORT` sets the port (default 6020).
+
+To run an example manually, use two terminals:
 
 ```console
 $ cargo run -p sparring -- run examples/raw/scenario.yaml --port raw=6020
@@ -20,17 +31,17 @@ The clients use only the Python standard library (3.12+).
 
 | Example | Shows |
 |---|---|
-| [`raw`](raw/scenario.yaml) | A made-up binary protocol, byte for byte. sparring speaks first; then login, a pause, a quote, heartbeats with timeouts, and `expect_close` |
-| [`multi`](multi/scenario.yaml) | `connections: 3`: three Redis-style clients ([RESP](https://redis.io/docs/latest/develop/reference/protocol-spec/)) at once. `-n 4 --wrong 2` makes one mismatch and one extra client fail |
-| [`fix44_new_order`](fix44_new_order/scenario.yaml) | The FIX basics: the session answers the logon, the order is matched and captured, the acknowledgement copies its values |
-| [`fix44_order_lifecycle`](fix44_order_lifecycle/scenario.yaml) | An order accepted, partly filled and cancelled; two captures feed the replies |
+| [`raw`](raw/scenario.yaml) | An invented binary protocol, byte for byte. sparring speaks first. Then a login, a pause, a quote, heartbeats with timeouts, and `expect_close` |
+| [`multi`](multi/scenario.yaml) | `connections: 3`: three Redis-style clients ([RESP](https://redis.io/docs/latest/develop/reference/protocol-spec/)) at the same time. With `-n 4 --wrong 2`, one mismatch and one extra client cause failures |
+| [`fix44_new_order`](fix44_new_order/scenario.yaml) | The FIX basics. The session answers the logon. A `recv` matches and captures the order, and the acknowledgement copies its values |
+| [`fix44_order_lifecycle`](fix44_order_lifecycle/scenario.yaml) | An order that sparring accepts, partly fills and cancels. Two captures give values to the replies |
 | [`fix44_bad_counterparty`](fix44_bad_counterparty/scenario.yaml) | A reject, a frame with a broken CheckSum (a raw message), and a reused sequence number (a header override) |
 | [`fix50sp2_venue`](fix50sp2_venue/scenario.yaml) | FIX 5.0 SP2 over FIXT 1.1 with a venue [dictionary](fix50sp2_venue/venue-fix50sp2.xml): custom fields by name and tag number, configured CompIDs |
-| [`fix44_scripted_session`](fix44_scripted_session/scenario.yaml) | `session: none`: logon, heartbeat, test request and logout scripted as actions |
+| [`fix44_scripted_session`](fix44_scripted_session/scenario.yaml) | `session: none`: the scenario does the logon, heartbeat, test request and logout as actions. See [Turn off the session](../docs/fix.md#turn-off-the-session) |
 
-[`fix_client.py`](fix_client.py) is the small FIX client the FIX examples share: framing, CheckSum and sequence checks, nothing more.
+All FIX examples use [`fix_client.py`](fix_client.py). It is a small FIX client that does framing, CheckSum and sequence checks, and nothing more.
 
 ## In tests
 
-- [`pytest/test_orders.py`](pytest/test_orders.py): sparring inside pytest, sync and async, including how a failure reads. Run it with `pytest examples/pytest`.
-- [`new_order.rs`](../crates/sparring-core/examples/new_order.rs): sparring inside a Rust program. Run it with `cargo run -p sparring-core --example new_order`.
+- [`pytest/test_orders.py`](pytest/test_orders.py): sparring in pytest, sync and async. It also shows what a failure looks like. Run it with `pytest examples/pytest`.
+- [`new_order.rs`](../crates/sparring-core/examples/new_order.rs): sparring in a Rust program. Run it with `cargo run -p sparring-core --example new_order`.

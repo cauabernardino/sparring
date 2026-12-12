@@ -1,11 +1,11 @@
 # Scenarios
 
-A scenario is one YAML file describing the conversation sparring holds with each client that connects to it: the messages it knows and the actions it performs, always seen from sparring's side.
+A scenario is one YAML file. It describes the conversation that sparring has with each client that connects to it: the messages that sparring knows and the actions that it does. Each action is a step that sparring does.
 
 ```yaml
-name: greeting                 # optional; defaults to the file name
+name: greeting                 # optional; the default is the file name
 protocol: raw
-connections: 2                 # optional; how many clients to expect (default 1)
+connections: 2                 # optional; the number of clients to expect (default 1)
 
 messages:
   hello: "HELLO\n"
@@ -13,23 +13,23 @@ messages:
 
 actions:
   - send: welcome              # sparring speaks first
-  - recv: hello                # then expects the client's HELLO
+  - recv: hello                # then it expects HELLO from the client
     timeout: 5s
-  - expect_close               # and expects the client to hang up
+  - expect_close               # and it expects the client to close the connection
 ```
 
 ## Top-level keys
 
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | no | Identifier used by `--port NAME=PORT`, `run.address(name)` and reports. Defaults to the file stem; inline scenarios must set it |
+| `name` | no | The identifier for `--port NAME=PORT`, `run.address(name)` and reports. The default is the file name without its extension. An inline scenario must set it |
 | `protocol` | **yes** | `raw`, or a FIX version: `fix42`, `fix44`, `fix50sp2` ([FIX](fix.md)) |
-| `connections` | no | Number of clients this scenario expects, ≥ 1 (default `1`). Each plays the actions on its own connection |
-| `messages` | when an action uses one | Named messages, by identifier |
+| `connections` | no | The number of clients that the scenario expects, 1 or more (default `1`). Each client plays the actions on its own connection |
+| `messages` | when an action uses one | The named messages, by identifier |
 | `actions` | **yes** | The conversation, in order |
 | `dictionary`, `session` | no | FIX only ([FIX](fix.md)) |
 
-Identifiers (`name`, message names, capture names) start with a letter and use letters, digits, `_` and `-`, up to 64 characters.
+An identifier (`name`, a message name, a capture name) starts with a letter. It contains letters, digits, `_` and `-`, and it has a maximum of 64 characters.
 
 ## Messages (`protocol: raw`)
 
@@ -42,23 +42,23 @@ messages:
   login: "\x12\x00\x02\x01trader\x00s3cret\x00"
 ```
 
-- `"\x80"` is the single byte 0x80, not its UTF-8 encoding. A character above U+00FF is an error.
-- An empty message is an error (expecting nothing would always pass).
-- A value that isn't a string (`ping: 1`) is an error with a hint to quote it.
+- `"\x80"` is the single byte 0x80. It is not the UTF-8 encoding of that character. A character above U+00FF is an error.
+- An empty message is an error, because a `recv` of an empty message would always pass.
+- A value that is not a string (`ping: 1`) is an error. The error tells you to put quotes around it.
 
-Raw `recv` compares bytes exactly. For protocols sparring understands (FIX), messages are written by field instead.
+A raw `recv` compares the bytes exactly. For FIX, you write messages by field ([FIX](fix.md)).
 
 ## Actions
 
-Each list item is one action, with the action as the key and its options as sibling keys. Actions that take no value can be written as a bare word.
+Each item in the list is one action. The action is the key, and its options are sibling keys. You can write an action without a value as a bare word.
 
 | Action | Value | Options | Checks the client | What sparring does |
 |---|---|---|---|---|
-| `send` | message | | no | writes the message |
-| `recv` | message | `timeout` (default `10s`), `as` (FIX) | **yes** | waits for the message and compares it |
-| `pause` | duration | | no | waits; whatever the client sends meanwhile is kept for the next `recv` |
-| `close` | | | no | closes the connection |
-| `expect_close` | | `timeout` (default `10s`) | **yes** | expects the client to close the connection without sending anything else |
+| `send` | message | | no | Writes the message |
+| `recv` | message | `timeout` (default `10s`), `as` (FIX) | **yes** | Waits for the message and compares it |
+| `pause` | duration | | no | Waits. It keeps the data that the client sends for the next `recv` |
+| `close` | | | no | Closes the connection |
+| `expect_close` | | `timeout` (default `10s`) | **yes** | Expects the client to close the connection and to send nothing more |
 
 ```yaml
 actions:
@@ -67,29 +67,40 @@ actions:
     timeout: 2s
   - pause: 500ms
   - close                     # bare form
-  - expect_close:             # with options: a null value plus sibling keys
+  - expect_close:             # with options: no value, and sibling keys
     timeout: 3s
 ```
 
-`recv` and `expect_close` are **assertions**: each is a test case in the report.
+`recv` and `expect_close` are **assertions**. Each assertion is a test case in the report.
 
-How they behave:
+### How the actions work
 
-- **`recv`** fails as soon as the bytes received so far differ from the expected ones, without waiting for the rest. When it matches, exactly the message is consumed; anything after it stays buffered for the next action. It fails on its timeout (counted from the start of the `recv`) or when the client closes first.
-- **`expect_close`** passes when the client closes (a reset counts, with a note). Any data before the close fails it; with FIX, the session first answers Logout, Heartbeat and TestRequest ([FIX](fix.md#the-session)).
-- **The connection ends** after the last action. If the client sent bytes no action consumed, the connection still passes, with a warning. Unless the client already closed, sparring then closes the connection.
-- **`close` and `expect_close` end the conversation**: an action after either is an error.
-- **The first failure stops the connection**: the remaining actions are skipped, other connections carry on.
+- **`recv`** fails immediately when the received bytes are different from the expected bytes. It does not wait for the remaining bytes. When the message matches, `recv` takes only that message. The next action gets the bytes that come after it.
+- **`recv`** also fails when its timeout ends, or when the client closes the connection first. The timeout starts when the `recv` starts.
+- **`expect_close`** passes when the client closes the connection. A reset also passes, with a note. If the client sends data before it closes, `expect_close` fails. With FIX, the session first takes Logon, Heartbeat, TestRequest and Logout, and answers them ([FIX](fix.md#the-session)).
+- **`close` and `expect_close` end the conversation.** An action after one of them is an error.
+- **The first failure stops the connection.** sparring skips the remaining actions on that connection. The other connections continue.
 
-There is no `Shutdown` action: a run ends by itself once every expected client has played its scenario ([Running](running.md)).
+### After the last action
+
+The connection ends after the last action:
+
+- If the client sent bytes that no action took, the connection passes with a warning.
+- If the client did not close the connection, sparring closes it.
+
+You do not write a shutdown action. A run ends when each expected client has played its scenario ([Running](running.md)).
 
 ## Durations
 
-An integer and a unit, without a space: `250ms`, `10s`, `2m`. A bare number (`2`) is an error that suggests a unit. Timeouts must be greater than zero; `pause: 0ms` is allowed but warns.
+A duration is an integer and a unit, with no space: `250ms`, `10s`, `2m`.
+
+- A number without a unit (`2`) is an error. The error tells you which units to use.
+- A timeout must be more than zero.
+- `pause: 0ms` is permitted, but it gives a warning.
 
 ## Validation
 
-Every scenario is validated before anything listens. All problems in a file are reported at once (up to 20), each with its position:
+sparring validates each scenario before it listens. It shows all the problems in a file together (a maximum of 20), each with its position:
 
 ```text
 orders.yaml:12:5: unknown action 'recieve', did you mean 'recv'?
@@ -97,13 +108,14 @@ orders.yaml:14:11: recv references unknown message 'pnig', did you mean 'ping'?
 orders.yaml:3:14: connections must be at least 1
 ```
 
-Any error stops the run before it starts (CLI exit code 2). Warnings (an unused message, `pause: 0ms`, FIX fields outside the dictionary) are reported and the run goes on.
+- An error stops the run before it starts (CLI exit code 2).
+- A warning does not stop the run. Examples: a message that no action uses, `pause: 0ms`, a FIX field that is not in the dictionary.
 
-## Several clients, several scenarios
+## More than one client or scenario
 
-- `connections: N`: the scenario expects N identical clients. Each is numbered in the order it connected and plays every action on its own; a missing one fails the scenario, and so does an extra one. See [`examples/multi/scenario.yaml`](../examples/multi/scenario.yaml).
-- A run can play several scenarios at once. Each listens on its own port, and a client plays the scenario whose port it connected to ([ADR 0001](adr/0001-one-port-per-scenario.md)).
+- **`connections: N`.** The scenario expects N identical clients. sparring gives each client a number, in the order that they connect. Each client plays all the actions on its own connection. A missing client fails the scenario, and an extra client also fails it. See [`examples/multi/scenario.yaml`](../examples/multi/scenario.yaml).
+- **More than one scenario.** A run can play many scenarios at the same time. Each scenario listens on its own port. A client plays the scenario of the port that it connects to ([ADR 0001](adr/0001-one-port-per-scenario.md)).
 
 ## Inline scenarios
 
-Python and Rust accept YAML text as well as files (`Scenario.from_yaml`). Its `name` comes from the `name` key or from the API, and errors point at `<inline:NAME>:line:column`.
+Python and Rust also accept YAML text in place of a file (`Scenario.from_yaml`). The scenario name comes from the `name` key or from the API. Errors show the position as `<inline:NAME>:line:column`.

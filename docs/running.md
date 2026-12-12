@@ -1,12 +1,20 @@
 # Running
 
-A **run** plays one or more scenarios at once. It starts by validating every scenario and binding one port per scenario, then plays each scenario with the clients that connect to it. It ends by itself when the first of these happens:
+A **run** plays one or more scenarios at the same time:
 
-- **finished**: every scenario has had all its expected clients, and each one has played its actions;
-- **timed out**: the run's timeout expired (default `60s`);
-- **stopped**: Ctrl-C or SIGTERM in the CLI, or `stop()` from Python or Rust.
+1. It validates each scenario.
+2. It opens one port for each scenario.
+3. It plays each scenario with the clients that connect to its port.
 
-There's no "shutdown" step to script ([ADR 0002](adr/0002-runs-end-on-their-own.md)). When a run times out, the action in progress fails and the rest are skipped. When it's stopped, the action in progress and the rest are skipped.
+The run ends by itself when one of these conditions occurs:
+
+| Outcome | When |
+|---|---|
+| **finished** | Each scenario had all its expected clients, and each client played all its actions |
+| **timed out** | The run timeout ended (default `60s`). The current action fails, and sparring skips the remaining actions |
+| **stopped** | Ctrl-C or SIGTERM in the CLI, or `stop()` from Python or Rust. sparring skips the current action and the remaining actions |
+
+You do not write a shutdown step ([ADR 0002](adr/0002-runs-end-on-their-own.md)).
 
 ## Command line
 
@@ -21,23 +29,23 @@ cancels (127.0.0.1:54012)
   connection 1: 2/2 assertions passed
 ```
 
-| Flag | Default | |
+| Flag | Default | Meaning |
 |---|---|---|
-| `--port NAME=PORT` | a free port | Fixed port for one scenario; repeatable |
-| `--host IP` | `127.0.0.1` | Local address every scenario listens on; an IP, not a host name |
-| `--timeout DURATION` | `60s` | Run timeout, e.g. `30s`, `2m` |
+| `--port NAME=PORT` | a free port | A fixed port for one scenario. You can use it more than once |
+| `--host IP` | `127.0.0.1` | The local address for all scenarios. It must be an IP address, not a host name |
+| `--timeout DURATION` | `60s` | The run timeout, for example `30s` or `2m` |
 | `--report FILE` | none | Writes a JUnit report |
-| `-v`, `-vv` | | Log every action and the FIX session traffic / every byte |
+| `-v`, `-vv` | | `-v` logs each action and the FIX session traffic. `-vv` also logs each byte |
 
 | Exit code | Meaning |
 |---|---|
-| `0` | the run passed |
-| `1` | it finished, timed out or was stopped without passing |
-| `2` | bad input: an invalid scenario, a bad flag, an unknown `--port` name, a port in use |
+| `0` | The run passed |
+| `1` | The run finished, timed out or stopped, and it did not pass |
+| `2` | Bad input: an invalid scenario, a bad flag, an unknown `--port` name, or a port that is in use |
 
-Ctrl-C stops the run and still prints the report and writes `--report`.
+When you press Ctrl-C, sparring stops the run. It still prints the report and writes the `--report` file.
 
-Install with `cargo install sparring`, or run it from a checkout with `cargo run -p sparring -- run …`. FIX needs 0.1.0: until it is released, build from `main`.
+To install the CLI, use `cargo install sparring`. To run it from a checkout, use `cargo run -p sparring -- run …`. FIX support comes in version 0.1.0. Until that release, build sparring from `main`.
 
 ## Python
 
@@ -50,7 +58,7 @@ import sparring
 
 run = sparring.Run(timeout="30s")                    # host="127.0.0.1" by default
 run.scenario("scenarios/orders.yaml")                # a free port
-run.scenario("scenarios/cancels.yaml", port=9001)    # a fixed one
+run.scenario("scenarios/cancels.yaml", port=9001)    # a fixed port
 run.scenario(sparring.Scenario.from_yaml(TEXT, name="ping"))
 
 with run:                                            # or: async with run:
@@ -58,16 +66,17 @@ with run:                                            # or: async with run:
     gateway.place_order()
 
 run.report.write_junit("junit.xml")
-run.report.assert_passed()                           # AssertionError listing every failure
+run.report.assert_passed()                           # AssertionError that lists each failure
 ```
 
-- **Starting and waiting.** Entering the block validates and binds every scenario; leaving it waits for the run to end. Waiting doesn't hold the GIL, so threads keep running, and Ctrl-C still works.
-- **Stopping early.** `run.stop()` stops the run from any thread or coroutine. An exception inside the block also stops it and propagates; the report is still available.
-- **Single use.** A `Run` can be entered once. `run.scenario(...)` loads the file at once, raising `ScenarioError`, and returns the `Scenario`.
-- **Errors.** `sparring.SparringError` is the base class. `ScenarioError` has `.file`, `.line`, `.column` and `.errors` (every problem); `StartError` covers names and ports.
-- **Forking.** Runs share one background runtime per process, created by the first run. A process forked after that can't use sparring in the child.
+- **Start and wait.** When the `with` block starts, sparring validates each scenario and opens its port. When the block ends, sparring waits for the run to end. The wait releases the GIL, so other threads continue to run, and Ctrl-C continues to work.
+- **Stop early.** `run.stop()` stops the run. You can call it from any thread or coroutine. An exception in the block also stops the run, and the exception continues to the caller. The report is still available.
+- **Single use.** You can enter a `Run` one time only.
+- **Load scenarios.** `run.scenario(...)` loads the file immediately and returns the `Scenario`. If the file is not valid, it raises `ScenarioError`.
+- **Errors.** `sparring.SparringError` is the base class. `ScenarioError` has `.file`, `.line`, `.column` and `.errors` (all the problems). `StartError` is for problems with names and ports.
+- **Forks.** All runs in a process use one background runtime. The first run creates it. If the process forks after that, the child process cannot use sparring.
 
-[`examples/pytest/test_orders.py`](../examples/pytest/test_orders.py) shows it in pytest, sync and async, including how to inspect a failure.
+[`examples/pytest/test_orders.py`](../examples/pytest/test_orders.py) shows sparring in pytest, sync and async. It also shows how to examine a failure.
 
 ## Rust
 
@@ -95,14 +104,15 @@ async fn order_is_acknowledged() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- **Builder.** `.scenario(...)` takes a path or a `Scenario` (`Scenario::from_yaml(text)?.named("ping")` for inline ones). `Run::builder()` also takes `.scenario_on(source, port)`, `.host(ip)` and `.timeout(duration)`. `start()` binds every port and returns at once; `finished()` waits for the end and returns the `Report`.
-- **Stopping.** `run.stop_handle()` gives a cloneable handle whose `stop()` ends the run early. Dropping a `Run` without awaiting `finished()` stops it.
-- **Runtime.** sparring runs on your tokio runtime. A client using blocking I/O inside a current-thread `#[tokio::test]` starves it, so use `flavor = "multi_thread"` or an async client.
+- **Builder.** `.scenario(...)` takes a path or a `Scenario`. For an inline scenario, use `Scenario::from_yaml(text)?.named("ping")`. `Run::builder()` also has `.scenario_on(source, port)`, `.host(ip)` and `.timeout(duration)`.
+- **Start and wait.** `start()` opens each port and returns immediately. `finished()` waits for the end of the run and returns the `Report`.
+- **Stop early.** `run.stop_handle()` gives a handle that you can clone. Its `stop()` ends the run. If you drop a `Run` before `finished()` returns, the run stops.
+- **Runtime.** sparring runs on your tokio runtime. A client with blocking I/O blocks a current-thread `#[tokio::test]`. Use `flavor = "multi_thread"` or an async client.
 
-[`crates/sparring-core/examples/new_order.rs`](../crates/sparring-core/examples/new_order.rs) is a complete program: `cargo run -p sparring-core --example new_order`.
+[`crates/sparring-core/examples/new_order.rs`](../crates/sparring-core/examples/new_order.rs) is a full program. Run it with `cargo run -p sparring-core --example new_order`.
 
 ## Ports and clients
 
-- Each scenario listens on its own port. A client plays the scenario whose port it connects to, so several scenarios can run side by side.
-- Ports are free ones unless fixed. The address is known as soon as the run has started: the CLI prints it, `run.address(name)` returns it.
-- Don't probe a scenario's port to check it's up: a probe is a connection, and counts as one of the scenario's clients. Wait for the `listening on` line, or use the API.
+- Each scenario listens on its own port. A client plays the scenario of the port that it connects to. So many scenarios can run at the same time.
+- sparring uses a free port unless you set one. The address is known when the run starts: the CLI prints it, and `run.address(name)` returns it.
+- Do not connect to a port to check that it is ready. That connection is a client of the scenario, and sparring counts it. Wait for the `listening on` line, or use the API.

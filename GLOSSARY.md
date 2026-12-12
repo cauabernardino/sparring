@@ -1,15 +1,15 @@
 # sparring
 
-sparring plays the other side of a protocol session (usually the exchange or server) so that a client can be tested against it. This glossary fixes the words used in scenarios, reports, code and docs.
+sparring plays the other side of a protocol session, usually the exchange or the server, so that you can test a client against it. This glossary gives the words to use in scenarios, reports, code and docs.
 
 ## Language
 
 **Scenario**:
-The conversation sparring holds with each client that connects to it: the messages it knows and the ordered actions it performs. One scenario can serve several identical clients, each played separately.
+The conversation that sparring has with each client that connects to it: the messages that it knows and the actions that it does, in order. One scenario can serve many identical clients. Each client plays it on its own connection.
 _Avoid_: Mapping, test, script
 
 **Action**:
-One entry in a scenario, always seen from sparring's side: sending a message, expecting one, pausing, closing the connection, or expecting the client to close it.
+One step that sparring does in a scenario: send a message, expect a message, pause, close the connection, or expect the client to close it.
 _Avoid_: Step, instruction, command
 
 **Message**:
@@ -17,33 +17,33 @@ A named unit of data a scenario sends or expects, as it travels over the wire.
 _Avoid_: Packet, frame, payload
 
 **Assertion**:
-An action that checks the client's behaviour (expecting a message, expecting the client to disconnect). Each assertion is a test case in a report.
+An action that checks what the client does: expect a message, or expect the client to close the connection. Each assertion is a test case in a report.
 _Avoid_: Check, expectation, test case
 
 **Run**:
-One execution of sparring over a set of scenarios. It ends by itself once every scenario has finished, when its timeout expires, or when it is stopped.
+One execution of sparring with a set of scenarios. It ends by itself when all scenarios finish, when its timeout ends, or when a user or the API stops it.
 _Avoid_: Session, suite, test run
 
 **Dictionary**:
-The definition of one FIX version that sparring reads messages with: field names and tags, message types, enum values and repeating groups. Built in per protocol, or supplied by the scenario for venue-specific fields.
+The definition of one FIX version that sparring uses to read and write messages: field names and tags, message types, enum values and repeating groups. Each FIX protocol has a built-in dictionary. A scenario can give its own dictionary for the fields of a venue.
 _Avoid_: Schema (reserved for SBE), spec
 
 **Session**:
-The protocol layer sparring runs under a scenario's actions on each connection: it stamps headers, counts sequence numbers and answers logon, logout, heartbeats and test requests by itself. A scenario can turn it off to script that traffic by hand.
+The protocol layer that sparring runs below the actions of a scenario, on each connection. It writes the headers, counts the sequence numbers, and answers logon, logout, heartbeats and test requests by itself. A scenario can turn it off (`session: none`) and do that work with actions.
 _Avoid_: Connection (the TCP link the session runs on)
 
 **Matcher**:
-A rule a received field must satisfy in an expected message, other than plain equality: a regular expression, a set of allowed values, present or absent.
+A rule, other than equality, for a field in an expected message: a regular expression, a set of permitted values, present or absent.
 _Avoid_: Predicate, filter
 
 **Capture**:
-A received message kept under a name (`as: order`) so that later messages can reuse its values (`{{order.ClOrdID}}`).
+A received message that sparring keeps with a name (`as: order`), so that later messages can use its values (`{{order.ClOrdID}}`).
 _Avoid_: Variable, binding
 
 **Template**:
-A value in a message sparring sends that is filled in from a capture when it is sent, e.g. `"EX-{{order.ClOrdID}}"`.
+A value in a message that sparring sends. sparring fills it from a capture when it sends the message, for example `"EX-{{order.ClOrdID}}"`.
 _Avoid_: Placeholder, variable
 
 **Client**:
-The program under test, connecting to sparring.
+The program that you test. It connects to sparring.
 _Avoid_: Peer, user, SUT

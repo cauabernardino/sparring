@@ -1,12 +1,12 @@
 # sparring
 
-A sparring partner for network clients. Describe a protocol session in YAML, let sparring play the other side (usually the exchange or server), and check how your client behaves: from the command line in CI, or inside your Python and Rust tests.
+A sparring partner for network clients. You describe a protocol session in YAML. sparring plays the other side, usually the exchange or the server, and checks what your client does. Use it from the command line in CI, or in your Python and Rust tests.
 
-- **FIX 4.2, 4.4 and 5.0 SP2** by field name, with matchers, values captured from the client, and a built-in session (headers, sequence numbers, logon, heartbeats).
-- **Any TCP protocol** byte for byte, text or binary.
-- **CI-first**: deterministic scenarios, exit codes, JUnit reports, readable failures.
+- **FIX 4.2, 4.4 and 5.0 SP2** by field name. Matchers check the fields, captures copy values from the client, and a built-in session does headers, sequence numbers, logon and heartbeats.
+- **All TCP protocols** byte for byte, text or binary.
+- **Made for CI**: scenarios that always give the same result, exit codes, JUnit reports and clear failures.
 
-> Alpha. Released 0.0.x speaks raw protocols; FIX is on `main` and ships with 0.1.0.
+> Alpha. The released 0.0.x versions speak raw protocols only. FIX is on `main` and comes in 0.1.0.
 
 ## A scenario
 
@@ -41,7 +41,7 @@ actions:
   - expect_close                        # the client must hang up
 ```
 
-Actions are seen from sparring's side: `send`, `recv`, `pause`, `close`, `expect_close`. When the client does something else, the report says exactly what:
+Actions describe what sparring does: `send`, `recv`, `pause`, `close`, `expect_close`. When the client does something different, the report tells you exactly what:
 
 ```text
 NewOrderSingle (D) did not match:
@@ -61,7 +61,7 @@ orders (127.0.0.1:6020)
   connection 1: 4/4 assertions passed
 ```
 
-The run ends by itself once every expected client has played the scenario, or after `--timeout` (default `60s`). Exit codes: `0` passed, `1` failed, `2` bad input.
+The run ends by itself when each expected client has played the scenario, or after `--timeout` (default `60s`). Exit codes: `0` passed, `1` failed, `2` bad input.
 
 **Python** (`pip install sparring`)
 
@@ -74,7 +74,7 @@ def test_orders(gateway):
     with run:                                   # or: async with run:
         gateway.connect(*run.address("orders"))
         gateway.place_order()
-    run.report.assert_passed()                  # AssertionError listing every failure
+    run.report.assert_passed()                  # AssertionError that lists each failure
 ```
 
 **Rust** (`sparring-core`)
@@ -89,11 +89,11 @@ assert!(report.passed(), "{report}");
 
 ## Examples
 
-[`examples/`](examples) has one folder per example, a scenario and the client that plays it. `examples/run_example NAME` runs both:
+[`examples/`](examples) has one folder for each example, with a scenario and a client that plays it. `examples/run_example NAME` runs the two:
 
 | Example | Shows |
 |---|---|
-| [`raw`](examples/raw/scenario.yaml) | a binary protocol: escapes, timeouts, pauses, heartbeats, sparring speaking first |
+| [`raw`](examples/raw/scenario.yaml) | a binary protocol: escapes, timeouts, pauses, heartbeats; sparring speaks first |
 | [`multi`](examples/multi/scenario.yaml) | three Redis-style clients at once, and what happens to a fourth |
 | [`fix44_new_order`](examples/fix44_new_order/scenario.yaml) | the FIX basics: logon, an order, its acknowledgement |
 | [`fix44_order_lifecycle`](examples/fix44_order_lifecycle/scenario.yaml) | an order accepted, partly filled and cancelled |
@@ -105,7 +105,7 @@ assert!(report.passed(), "{report}");
 
 ## Documentation
 
-[`docs/`](docs): [scenarios](docs/scenarios.md), [FIX](docs/fix.md), [running](docs/running.md) from the CLI, Python and Rust, and [reports](docs/reports.md). Vocabulary is in [`GLOSSARY.md`](GLOSSARY.md), design decisions in [`docs/adr/`](docs/adr).
+[`docs/`](docs) has pages about [scenarios](docs/scenarios.md), [FIX](docs/fix.md), [running](docs/running.md) from the CLI, Python and Rust, and [reports](docs/reports.md). [`GLOSSARY.md`](GLOSSARY.md) defines the words, and [`docs/adr/`](docs/adr) records the design decisions.
 
 ## Packages
 
@@ -115,7 +115,7 @@ assert!(report.passed(), "{report}");
 | `crates/sparring-core` | crates.io `sparring-core`: the engine, for Rust tests |
 | `crates/sparring-py` | PyPI `sparring`: the Python package |
 
-Working on sparring itself: [`DEVELOPMENT.md`](DEVELOPMENT.md).
+To work on sparring itself, read [`DEVELOPMENT.md`](DEVELOPMENT.md).
 
 ## License
 
