@@ -1,0 +1,31 @@
+# Several clients at once against a Redis-style server, spoken in RESP
+# (the Redis serialization protocol: https://redis.io/docs/latest/develop/reference/protocol-spec/).
+# Each of the 3 expected clients plays the whole conversation on its own
+# connection; a 4th one is reported as unexpected.
+#
+#   examples/run_example multi
+#   examples/run_example multi -n 4 --wrong 2    # client 2 asks for the wrong key, client 4 is extra
+name: multi
+protocol: raw
+connections: 3
+
+messages:
+  ping: "*1\r\n$4\r\nPING\r\n"
+  pong: "+PONG\r\n"
+  set_greeting: "*3\r\n$3\r\nSET\r\n$8\r\ngreeting\r\n$5\r\nhello\r\n"
+  ok: "+OK\r\n"
+  get_greeting: "*2\r\n$3\r\nGET\r\n$8\r\ngreeting\r\n"
+  hello: "$5\r\nhello\r\n"
+  quit: "*1\r\n$4\r\nQUIT\r\n"
+
+actions:
+  - recv: ping
+  - send: pong
+  - recv: set_greeting
+  - send: ok
+  - recv: get_greeting
+    timeout: 2s
+  - send: hello
+  - recv: quit
+  - send: ok
+  - close                       # like Redis, sparring hangs up after QUIT

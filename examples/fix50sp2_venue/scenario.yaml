@@ -1,0 +1,41 @@
+# FIX 5.0 SP2 over FIXT 1.1, with a venue's own dictionary: its custom fields
+# (5001, 5002) are used by name like any standard field, or by tag number.
+#
+#   examples/run_example fix50sp2_venue
+name: fix50sp2_venue
+protocol: fix50sp2
+dictionary: venue-fix50sp2.xml   # relative to this file; replaces the application dictionary
+
+session:
+  sender_comp_id: VENUE       # checked against what the client sends
+  target_comp_id: DESK-7
+
+messages:
+  filled:
+    ExecutionReport:
+      OrderID: "V-{{order.ClOrdID}}"
+      ExecID: "V-{{order.ClOrdID}}-1"
+      ExecType: Trade
+      OrdStatus: Filled
+      ClOrdID: "{{order.ClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      OrderQty: "{{order.OrderQty}}"
+      LastQty: "{{order.OrderQty}}"
+      LastPx: 64250.5
+      LeavesQty: 0
+      CumQty: "{{order.OrderQty}}"
+      AvgPx: 64250.5
+      VenueOrderTag: "{{order.5002}}"   # a template reads tag numbers too
+
+actions:
+  - recv: { Logon: { DefaultApplVerID: "9" } }   # FIX.5.0SP2; the session's reply carries it too
+  - recv:
+      NewOrderSingle:
+        OrdType: Market
+        SelfTradePrevention: CancelTaker   # a venue enum, by name
+        "5002": { present }                # a venue field, by tag number
+    as: order
+  - send: filled
+  - recv: Logout
+  - expect_close

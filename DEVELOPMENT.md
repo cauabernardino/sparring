@@ -18,7 +18,8 @@ crates/
 ├── sparring-core/   the engine: scenarios, runs, reports, JUnit (crates.io `sparring-core`)
 ├── sparring/        the `sparring` CLI (crates.io `sparring`)
 └── sparring-py/     Python bindings (PyPI `sparring`): thin pyo3 layer + Python API
-examples/            scenarios with matching Python clients
+examples/            one folder per example (scenario.yaml + client.py), run_example, a pytest example
+docs/                user documentation
 docs/adr/            architecture decisions
 GLOSSARY.md          the words used in code, scenarios and reports
 AGENTS.md            coding rules (CLAUDE.md points here)
@@ -49,29 +50,24 @@ make help       # every target
 Run it from source:
 
 ```bash
-cargo run -p sparring -- run examples/multi.yaml --port multi=6020
+cargo run -p sparring -- run examples/multi/scenario.yaml --port multi=6020
 ```
 
 or build it once and use the binary:
 
 ```bash
 make release
-./target/release/sparring run examples/multi.yaml --port multi=6020 --report junit.xml
+./target/release/sparring run examples/multi/scenario.yaml --port multi=6020 --report junit.xml
 ```
 
 Then drive it with a client from a second terminal:
 
 ```bash
-python3 examples/client_multi.py                   # 3 clients: the run passes (exit 0)
-python3 examples/client_multi.py -n 4 --wrong 2    # bad PING + an extra client: it fails (exit 1)
+python3 examples/multi/client.py                   # 3 clients: the run passes (exit 0)
+python3 examples/multi/client.py -n 4 --wrong 2    # wrong key + an extra client: it fails (exit 1)
 ```
 
-The other examples work the same way:
-
-```bash
-sparring run examples/dummy.yaml --port dummy=6020   # then: python3 examples/client_dummy.py
-sparring run examples/sbe.yaml --port sbe=6020       # then: python3 examples/client_sbe.py
-```
+Or let `examples/run_example multi -n 4 --wrong 2` do both steps. [`examples/README.md`](examples/README.md) lists every example.
 
 - `-v` / `-vv` log every action / every byte.
 - Ctrl-C (or SIGTERM) stops the run and still prints the report and writes `--report`.
@@ -95,10 +91,12 @@ uv run python
 ```python
 >>> import sparring, socket
 >>> run = sparring.Run(timeout="10s")
->>> run.scenario("../../examples/dummy.yaml")
+>>> run.scenario(sparring.Scenario.from_yaml(
+...     'protocol: raw\nmessages: {ping: "PING\\n", pong: "PONG\\n"}\nactions: [recv: ping, send: pong]',
+...     name="ping"))
 >>> with run:
-...     with socket.create_connection(run.address("dummy")) as client:
-...         client.sendall(b"+hello world-123neg"); client.recv(1024)
+...     with socket.create_connection(run.address("ping")) as client:
+...         client.sendall(b"PING\n"); client.recv(1024)
 >>> print(run.report)
 ```
 

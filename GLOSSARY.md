@@ -40,6 +40,10 @@ _Avoid_: Predicate, filter
 A received message kept under a name (`as: order`) so that later messages can reuse its values (`{{order.ClOrdID}}`).
 _Avoid_: Variable, binding
 
+**Template**:
+A value in a message sparring sends that is filled in from a capture when it is sent, e.g. `"EX-{{order.ClOrdID}}"`.
+_Avoid_: Placeholder, variable
+
 **Client**:
 The program under test, connecting to sparring.
 _Avoid_: Peer, user, SUT

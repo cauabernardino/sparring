@@ -1,0 +1,37 @@
+# A made-up binary protocol, played byte for byte. This is what `raw` is for:
+# protocols sparring has no codec for.
+#
+# Every frame: length (u16, little-endian, whole frame) | type (u8) | seq (u8) | payload.
+# Each side numbers its own frames from 1.
+#
+#   examples/run_example raw
+name: raw
+protocol: raw
+
+messages:
+  # sparring -> client
+  hello: "\x13\x00\x01\x01sparring-demo/1"                   # greeting with a version string
+  login_ok: "\x08\x00\x03\x02\x2A\x00\x00\x00"               # session id 42 (u32)
+  quote: "\x12\x00\x11\x03BTCUSD\xD4\xD8\x61\x00\xC8\xDA\x61\x00"  # bid 6412500, ask 6413000 (u32 each)
+  # client -> sparring
+  login: "\x12\x00\x02\x01trader\x00s3cret\x00"              # user and password, NUL-terminated
+  quote_request: "\x0A\x00\x10\x02BTCUSD"
+  heartbeat_3: "\x04\x00\x20\x03"
+  heartbeat_4: "\x04\x00\x20\x04"
+  bye: "\x04\x00\x7F\x05"
+
+actions:
+  - send: hello                 # sparring speaks first
+  - recv: login
+    timeout: 2s
+  - pause: 100ms                # a slow login check, on purpose
+  - send: login_ok
+  - recv: quote_request
+  - send: quote
+  - recv: heartbeat_3           # the client sends one every second while idle
+    timeout: 3s
+  - recv: heartbeat_4
+    timeout: 3s
+  - recv: bye
+  - expect_close:               # the client must hang up after saying bye
+    timeout: 2s
