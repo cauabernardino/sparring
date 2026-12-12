@@ -39,6 +39,12 @@ fn sparring() -> Command {
 
 /// Starts `sparring run` and waits for its "listening on" line.
 fn spawn_run(args: &[&str]) -> (Child, String) {
+    try_spawn_run(args).unwrap_or_else(|line| panic!("unexpected first line: {line:?}"))
+}
+
+/// Like `spawn_run`, but gives back the first line when it is not
+/// "listening on", after the child has exited.
+fn try_spawn_run(args: &[&str]) -> Result<(Child, String), String> {
     let mut child = sparring()
         .arg("run")
         .args(args)
@@ -49,17 +55,16 @@ fn spawn_run(args: &[&str]) -> (Child, String) {
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
-    let addr = line
-        .trim()
-        .rsplit_once(" listening on ")
-        .unwrap_or_else(|| panic!("unexpected first line: {line:?}"))
-        .1
-        .to_owned();
+    let Some((_, addr)) = line.trim().rsplit_once(" listening on ") else {
+        child.wait().unwrap();
+        return Err(line);
+    };
+    let addr = addr.to_owned();
     // Keep draining stdout so the child never blocks on a full pipe.
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut stdout, &mut std::io::sink());
     });
-    (child, addr)
+    Ok((child, addr))
 }
 
 const PING: &str = "protocol: raw\nmessages: {ping: PING}\nactions: [recv: ping, send: ping]\n";
@@ -109,21 +114,28 @@ fn failing_run_exits_1() {
 fn fixed_ports_and_host() {
     let dir = TempDir::new("port");
     let scenario = dir.file("ping.yaml", PING);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-
-    let (mut child, addr) = spawn_run(&[
-        path(&scenario),
-        "--port",
-        &format!("ping={port}"),
-        "--host",
-        "127.0.0.1",
-        "--timeout",
-        "300ms",
-    ]);
+    // A free port can be taken again between the probe and sparring's bind;
+    // sparring then exits 2 without a "listening on" line, so try another.
+    let (mut child, addr, port) = (0..5)
+        .find_map(|_| {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let (child, addr) = try_spawn_run(&[
+                path(&scenario),
+                "--port",
+                &format!("ping={port}"),
+                "--host",
+                "127.0.0.1",
+                "--timeout",
+                "300ms",
+            ])
+            .ok()?;
+            Some((child, addr, port))
+        })
+        .expect("a free port within 5 tries");
     assert_eq!(addr, format!("127.0.0.1:{port}"));
     // Nobody connects: the run times out and fails.
     assert_eq!(child.wait().unwrap().code(), Some(1));
