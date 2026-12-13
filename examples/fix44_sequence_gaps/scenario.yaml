@@ -7,12 +7,14 @@
 #      The session holds ORD-2 and sends a ResendRequest. The client sends
 #      3 and 4 again with PossDupFlag=Y. The session gives ORD-1, then the
 #      held ORD-2, to the actions, and drops the second copy of 4.
-#   3. The client loses the first acknowledgement and asks for a resend. The
-#      session sends both acknowledgements again, with PossDupFlag=Y and
-#      OrigSendingTime.
+#   3. The client loses the first acknowledgement and asks for it again.
+#      The session sends it again, with PossDupFlag=Y and OrigSendingTime.
 #
-# run_example prints the session traffic, so you can see each step. The
-# dropped copy of 4 shows as "session in: NewOrderSingle ... 34=4|43=Y".
+# run_example prints two parts. The client output shows each step. The
+# session traffic of sparring shows only what the session handles by itself:
+# the gap fill, its ResendRequest, the dropped copy of 4 (NewOrderSingle with
+# 34=4 and 43=Y) and the resent acknowledgement. Messages that a recv takes
+# are not session traffic.
 #
 #   examples/run_example fix44_sequence_gaps
 #
@@ -62,6 +64,6 @@ actions:
   - send: ack                             # MsgSeqNum 13
 
   # Step 3. No recv asks for the ResendRequest of the client, so the session
-  # answers it while this recv waits: 12 and 13 again, as possible duplicates.
+  # answers it while this recv waits: 12 again, as a possible duplicate.
   - recv: Logout
   - expect_close
