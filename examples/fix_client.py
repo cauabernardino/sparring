@@ -76,17 +76,20 @@ class FixClient:
         self.buffer = b""
         self.last_sent = time.monotonic()
 
-    def send(self, msg_type: str, *fields: tuple[int, str]) -> None:
+    def send(self, msg_type: str, *fields: tuple[int, str]) -> str:
+        """Sends a message with the next MsgSeqNum. Returns its SendingTime."""
+        now = sending_time()
         header = [
             (35, msg_type),
             (49, self.sender),
             (56, self.target),
             (34, str(self.next_out)),
-            (52, sending_time()),
+            (52, now),
         ]
         self.sock.sendall(frame(self.begin_string, header + list(fields)))
         self.next_out += 1
         self.last_sent = time.monotonic()
+        return now
 
     def recv(self, timeout: float = 5.0) -> Message:
         """The next message. Raises `Garbled` for a broken frame, `SeqTooLow`

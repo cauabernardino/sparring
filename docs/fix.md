@@ -5,7 +5,7 @@ Set `protocol` to `fix42`, `fix44` or `fix50sp2` and sparring speaks FIX tag=val
 - It reads and writes messages by field name.
 - It decodes the messages from the client and checks only the fields that you list.
 - It can copy values from a client message into its replies.
-- It runs a **session** below the actions. The session writes the headers, answers Logon, Logout, Heartbeat and TestRequest, and sends heartbeats on a timer.
+- It runs a **session** below the actions. The session writes the headers, answers Logon, Logout, Heartbeat and TestRequest, sends heartbeats on a timer, and recovers from sequence gaps.
 
 ```yaml
 protocol: fix44
@@ -158,9 +158,9 @@ The session checks each message when it arrives:
 - The first message must be a Logon.
 - `BeginString` must agree with the protocol.
 - `SenderCompID` and `TargetCompID` must be present. Their values must agree with the CompIDs of the session ([Session settings](#session-settings)).
-- `MsgSeqNum` must be present and a number. It must be one more than the previous number. The Logon from the client sets the first number.
+- `MsgSeqNum` must be present and a number. The Logon from the client sets the first number, unless you set `next_in_seq_num` ([Session settings](#session-settings)). A number that is too high or too low starts the rules in [Sequence gaps](#sequence-gaps).
 
-If a check fails, the current action fails, also when it is a `pause`. Example: `MsgSeqNum 5, expected 3`.
+If a check fails, the current action fails, also when it is a `pause`. Example: `BeginString FIX.4.2, expected FIX.4.4`.
 
 ### What the session answers
 
@@ -169,7 +169,45 @@ If a check fails, the current action fails, also when it is a `pause`. Example: 
 | Logon | Logon with `EncryptMethod=0` and the same `HeartBtInt`. It also sends `ResetSeqNumFlag=Y` if the client sent it, and `DefaultApplVerID=9` on FIX 5.0 SP2 |
 | TestRequest | Heartbeat with the same `TestReqID` |
 | Heartbeat | nothing |
+| ResendRequest | the messages again ([Sequence gaps](#sequence-gaps)) |
+| SequenceReset | nothing. It moves the next expected `MsgSeqNum` |
 | Logout | Logout |
+
+### Sequence gaps
+
+The session recovers from gaps in the sequence numbers in both directions, as a venue does. The rules come from QuickFIX ([`Session.cpp`](https://github.com/quickfix/quickfix/blob/master/src/C%2B%2B/Session.cpp)).
+
+**The client skips a number.** The session expects `MsgSeqNum` 5:
+
+| The client sends | The session |
+|---|---|
+| 5 | accepts it. Then it accepts the held messages that are now in sequence |
+| 7 | holds the message and sends `ResendRequest` with `BeginSeqNo=5` and `EndSeqNo=0`. While the gap is open, it sends no other ResendRequest |
+| 3 with `PossDupFlag=Y` | drops it as a duplicate. The report shows it as session traffic |
+| 3 without `PossDupFlag` | fails the current action with `MsgSeqNum 3 is too low, expected 5`. It sends Logout with `Text=MsgSeqNum too low, expecting 5 but received 3` and closes the connection |
+
+More rules:
+
+- The client fills the gap. It sends the messages again with `PossDupFlag=Y`, or it skips them with `SequenceReset` and `GapFillFlag=Y`. A message that the client sends again goes to the actions like all other messages.
+- A held message goes to the actions only when its turn comes.
+- A Logon or a ResendRequest that is too high gets its answer immediately. A Logout that is too high gets its answer and no ResendRequest.
+- `SequenceReset` with `GapFillFlag=Y` sets the next expected number to its `NewSeqNo`. `NewSeqNo` must be more than its own `MsgSeqNum`.
+- `SequenceReset` without `GapFillFlag=Y` is a reset. The session does not check its `MsgSeqNum`. Its `NewSeqNo` must not be lower than the expected number.
+
+**The client asks for a resend.** The session answers a ResendRequest immediately, also when its `MsgSeqNum` is too high. For each number from `BeginSeqNo` to `EndSeqNo` (`0` means the last number sent):
+
+- An application message that sparring sent goes again: the same `MsgSeqNum` and fields, `PossDupFlag=Y`, `OrigSendingTime` with the first `SendingTime`, and a new `SendingTime`.
+- Session messages, raw strings and numbers that sparring did not send become one `SequenceReset` with `GapFillFlag=Y` for each run of numbers.
+- A `BeginSeqNo` above the last number sent gets no messages. A `BeginSeqNo` or `EndSeqNo` that is missing or not a number fails the current action.
+
+To test how a client recovers, start the sequence numbers at other values ([Session settings](#session-settings)), or make a gap with a changed `MsgSeqNum` ([Change the header](#change-the-header)):
+
+```yaml
+session:
+  next_out_seq_num: 20   # sparring's Logon has MsgSeqNum 20; the client asks for 1 to 19
+```
+
+[`examples/fix44_sequence_gaps/scenario.yaml`](../examples/fix44_sequence_gaps/scenario.yaml) shows all of these steps. Its client loses messages on purpose, and the session recovers from each gap.
 
 ### Heartbeats and silent clients
 
@@ -225,7 +263,7 @@ Application messages always go to the actions, in the order that they arrive.
 
 So `- recv: Logon` is optional. If you do not write it, the session still answers the Logon. Write it when you want to check the fields of the Logon.
 
-`expect_close` works in the same way. Before the client closes the connection, the session takes a Logon, Heartbeat, TestRequest or Logout, and answers it. A reset also counts as a close.
+`expect_close` works in the same way. Before the client closes the connection, the session takes a Logon, Heartbeat, TestRequest, ResendRequest, SequenceReset or Logout, and answers it. A reset also counts as a close.
 
 The report shows all the messages that the session handled as **session traffic**. This includes session messages that come after the last action.
 
@@ -236,15 +274,19 @@ session:
   sender_comp_id: VENUE   # optional
   target_comp_id: DESK-7  # optional
   heartbeat: off          # optional: on (default) or off
+  next_out_seq_num: 20    # optional: MsgSeqNum of the first message from sparring (default 1)
+  next_in_seq_num: 5      # optional: MsgSeqNum the session expects on the Logon
 ```
 
 `heartbeat: off` turns off the timers. The session still answers and checks messages.
+
+`next_out_seq_num` and `next_in_seq_num` take a whole number of 1 or more. If you do not set `next_in_seq_num`, the Logon from the client sets the first number. A Logon with `ResetSeqNumFlag=Y` starts both directions at 1, as in FIX. Then the two settings do not apply.
 
 If you do not set the CompIDs, sparring takes them from the first message of the client. The TargetCompID of the client becomes the SenderCompID of sparring, and the opposite. After that, the session checks them on each message.
 
 ### Each connection is a new session
 
-Outgoing sequence numbers start at 1 on each connection. sparring keeps no session data between connections or between runs.
+Outgoing sequence numbers start at 1 on each connection, or at `next_out_seq_num`. sparring keeps no session data between connections or between runs.
 
 ### Change the header
 
@@ -254,7 +296,7 @@ When the scenario lists a header field, sparring sends that value in place of th
   - send: { Heartbeat: { MsgSeqNum: 1 } }       # a sequence number that sparring used before
 ```
 
-A message with a changed `MsgSeqNum` still uses up the next session number. So the next message skips one number. A real FIX engine sees this as a gap and asks for a resend.
+A message with a changed `MsgSeqNum` does not use up a session number. If the changed number is higher than the next session number, the session continues after it. So `MsgSeqNum: 9`, when the next number is 5, makes a gap of 5 to 8. A real FIX engine sees the gap and asks for a resend. The session then sends a gap fill for these numbers.
 
 ### Turn off the session
 
@@ -275,6 +317,7 @@ Then sparring does only what the actions say. It sends no answers, it checks onl
 | A Heartbeat while a `recv` waits for an order | the session takes it, and the `recv` continues to wait | the `recv` fails with a mismatch |
 | A message before the client closes, in `expect_close` | the session takes Logon, Heartbeat, TestRequest and Logout | each message fails `expect_close` |
 | Heartbeats and silent clients | the session sends heartbeats and test requests, and fails a silent client | no timers |
+| Sequence gaps | the session sends ResendRequest, and answers a ResendRequest | no checks. The actions get ResendRequest and SequenceReset |
 | Session traffic in the report | the messages that the session handled | none. A session message after the last action gives a warning |
 
 With `session: none`, the scenario must do the session work:
@@ -309,4 +352,5 @@ The full example is [`examples/fix44_scripted_session/scenario.yaml`](../example
 sparring does not support these items yet:
 
 - Repeating groups in scenarios. sparring decodes received messages with groups correctly, but a group field in a scenario is an error.
-- ResendRequest, SequenceReset and sequence gaps.
+- `NextExpectedMsgSeqNum (789)` on Logon.
+- Reject messages. Where a real venue sends a Reject, the session fails the connection.

@@ -687,3 +687,34 @@ fn heartbeat_is_on_unless_turned_off() {
         ["2:23: 'heartbeat' must be on or off, found a number"]
     );
 }
+
+#[test]
+fn sequence_numbers_can_start_elsewhere() {
+    let scenario = load(
+        "protocol: fix44\nsession: { next_out_seq_num: 20, next_in_seq_num: 5 }\nactions:\n  - recv: Logon\n",
+    );
+    let Protocol::Fix(fix) = &scenario.protocol else {
+        panic!("not FIX");
+    };
+    let session = fix.session.as_ref().unwrap();
+    assert_eq!(session.next_out_seq_num, Some(20));
+    assert_eq!(session.next_in_seq_num, Some(5));
+
+    let errors = errors(
+        r#"
+protocol: fix44
+session:
+  next_out_seq_num: 0
+  next_in_seq_num: five
+actions:
+  - recv: Logon
+"#,
+    );
+    assert_eq!(
+        errors,
+        [
+            "4:21: 'next_out_seq_num' must be a whole number of 1 or more, found 0",
+            "5:20: 'next_in_seq_num' must be a whole number of 1 or more, found 'five'",
+        ]
+    );
+}
