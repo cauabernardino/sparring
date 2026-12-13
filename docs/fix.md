@@ -207,6 +207,8 @@ session:
   next_out_seq_num: 20   # sparring's Logon has MsgSeqNum 20; the client asks for 1 to 19
 ```
 
+[`examples/fix44_sequence_gaps/scenario.yaml`](../examples/fix44_sequence_gaps/scenario.yaml) shows all of these steps. Its client loses messages on purpose, and the session recovers from each gap.
+
 ### Heartbeats and silent clients
 
 After sparring sends its Logon, the session watches the time, as a real venue does. It uses the `HeartBtInt` from the Logon of the client, in whole seconds:

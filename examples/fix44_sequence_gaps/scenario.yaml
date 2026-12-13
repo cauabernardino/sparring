@@ -1,0 +1,67 @@
+# Sequence gaps in both directions, and how the session recovers from them.
+# The client loses messages on purpose, so each recovery path runs once:
+#
+#   1. sparring's numbers start at 10. The client asks for 1 to 9, and the
+#      session skips them with a gap fill (a SequenceReset, GapFillFlag=Y).
+#   2. The client loses its order ORD-1 (MsgSeqNum 3) and sends ORD-2 (4).
+#      The session holds ORD-2 and sends a ResendRequest. The client sends
+#      3 and 4 again with PossDupFlag=Y. The session gives ORD-1, then the
+#      held ORD-2, to the actions, and drops the second copy of 4.
+#   3. The client loses the first acknowledgement and asks for a resend. The
+#      session sends both acknowledgements again, with PossDupFlag=Y and
+#      OrigSendingTime.
+#
+# run_example prints the session traffic, so you can see each step. The
+# dropped copy of 4 shows as "session in: NewOrderSingle ... 34=4|43=Y".
+#
+#   examples/run_example fix44_sequence_gaps
+#
+# See "Sequence gaps" in docs/fix.md.
+name: fix44_sequence_gaps
+protocol: fix44
+session:
+  next_out_seq_num: 10   # the Logon reply has MsgSeqNum 10; the client expects 1
+
+messages:
+  ack:
+    ExecutionReport:
+      OrderID: "EX-{{order.ClOrdID}}"
+      ExecID: "EX-{{order.ClOrdID}}-1"
+      ExecType: New
+      OrdStatus: New
+      ClOrdID: "{{order.ClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      LeavesQty: "{{order.OrderQty}}"
+      CumQty: 0
+      AvgPx: 0
+
+actions:
+  - recv: { Logon: { HeartBtInt: 30 } }
+
+  # Step 1. This recv checks that the client sees the gap. When the recv
+  # passes, the session answers: one gap fill for 1 to 10, NewSeqNo 11.
+  # The Logon (10) is a session message, so the gap fill covers it too.
+  - recv: { ResendRequest: { BeginSeqNo: 1, EndSeqNo: 0 } }
+
+  # Step 2. ORD-2 comes first, with MsgSeqNum 4. The session holds it and
+  # asks for 3 onwards. No action sees the gap: the actions get the orders
+  # in sequence.
+  - recv:
+      NewOrderSingle:
+        ClOrdID: ORD-1
+        PossDupFlag: Y                    # sent again after the ResendRequest
+        OrigSendingTime: { present }
+    as: order
+  - send: ack                             # MsgSeqNum 12
+  - recv:
+      NewOrderSingle:
+        ClOrdID: ORD-2
+        PossDupFlag: { absent }           # the first copy, held until its turn
+    as: order
+  - send: ack                             # MsgSeqNum 13
+
+  # Step 3. No recv asks for the ResendRequest of the client, so the session
+  # answers it while this recv waits: 12 and 13 again, as possible duplicates.
+  - recv: Logout
+  - expect_close

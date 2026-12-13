@@ -98,6 +98,7 @@ assert!(report.passed(), "{report}");
 | [`fix44_new_order`](examples/fix44_new_order/scenario.yaml) | the FIX basics: logon, an order, its acknowledgement |
 | [`fix44_order_lifecycle`](examples/fix44_order_lifecycle/scenario.yaml) | an order accepted, partly filled and cancelled |
 | [`fix44_bad_counterparty`](examples/fix44_bad_counterparty/scenario.yaml) | rejects, a broken frame, a reused sequence number |
+| [`fix44_sequence_gaps`](examples/fix44_sequence_gaps/scenario.yaml) | sequence gaps in both directions: resend requests, gap fills, duplicates |
 | [`fix50sp2_venue`](examples/fix50sp2_venue/scenario.yaml) | FIX 5.0 SP2 with a venue's own dictionary and fields |
 | [`fix44_scripted_session`](examples/fix44_scripted_session/scenario.yaml) | the session scripted by hand: heartbeats, test request, logout |
 | [`pytest/test_orders.py`](examples/pytest/test_orders.py) | sparring inside pytest |

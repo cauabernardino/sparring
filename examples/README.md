@@ -36,6 +36,7 @@ The clients use only the Python standard library (3.12+).
 | [`fix44_new_order`](fix44_new_order/scenario.yaml) | The FIX basics. The session answers the logon. A `recv` matches and captures the order, and the acknowledgement copies its values |
 | [`fix44_order_lifecycle`](fix44_order_lifecycle/scenario.yaml) | An order that sparring accepts, partly fills and cancels. Two captures give values to the replies |
 | [`fix44_bad_counterparty`](fix44_bad_counterparty/scenario.yaml) | A reject, a frame with a broken CheckSum (a raw message), and a reused sequence number (a header override) |
+| [`fix44_sequence_gaps`](fix44_sequence_gaps/scenario.yaml) | Sequence gaps in both directions. The client loses messages on purpose. The session sends a gap fill and a ResendRequest, holds an early order, drops a duplicate, and sends acknowledgements again. See [Sequence gaps](../docs/fix.md#sequence-gaps) |
 | [`fix50sp2_venue`](fix50sp2_venue/scenario.yaml) | FIX 5.0 SP2 over FIXT 1.1 with a venue [dictionary](fix50sp2_venue/venue-fix50sp2.xml): custom fields by name and tag number, configured CompIDs |
 | [`fix44_scripted_session`](fix44_scripted_session/scenario.yaml) | `session: none`: the scenario does the logon, heartbeat, test request and logout as actions. See [Turn off the session](../docs/fix.md#turn-off-the-session) |
 
