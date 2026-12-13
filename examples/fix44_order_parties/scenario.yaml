@@ -1,0 +1,69 @@
+# Repeating groups: an order with its parties, and an acknowledgement that
+# gives the parties back. The order has two parties (NoPartyIDs):
+#
+#   [0] the firm that enters the order, with its trader as a party sub-ID
+#       (NoPartySubIDs, a group inside the entry);
+#   [1] the client account.
+#
+# The recv checks the parties entry by entry. The send writes the venue as
+# the executing firm, then copies the entering firm and its trader from the
+# order.
+#
+#   examples/run_example fix44_order_parties
+#   examples/run_example fix44_order_parties --wrong   # parties in the wrong order
+#
+# With --wrong, the recv fails. Each line of the report names the entry
+# that does not match. The first line is:
+#
+#   NoPartyIDs (453)[0] PartyID (448): expected to match /^FIRM-/; got ACC-42
+#
+# See "Repeating groups" in docs/fix.md.
+name: fix44_order_parties
+protocol: fix44
+
+messages:
+  ack:
+    ExecutionReport:
+      OrderID: "EX-{{order.ClOrdID}}"
+      ExecID: "EX-{{order.ClOrdID}}-1"
+      ExecType: New
+      OrdStatus: New
+      ClOrdID: "{{order.ClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      LeavesQty: "{{order.OrderQty}}"
+      CumQty: 0
+      AvgPx: 0
+      # sparring writes NoPartyIDs=2 itself, from the number of entries.
+      NoPartyIDs:
+        # Any order works here: sparring sends the fields of an entry in
+        # dictionary order, PartyID first.
+        - PartyRole: ExecutingFirm
+          PartyIDSource: D
+          PartyID: VENUE-1
+        # Entries count from 0: [0] is the entering firm of the order.
+        - PartyID: "{{order.NoPartyIDs[0].PartyID}}"
+          PartyIDSource: "{{order.NoPartyIDs[0].PartyIDSource}}"
+          PartyRole: "{{order.NoPartyIDs[0].PartyRole}}"
+          NoPartySubIDs:
+            - PartySubID: "{{order.NoPartyIDs[0].NoPartySubIDs[0].PartySubID}}"
+              PartySubIDType: Person
+
+actions:
+  - recv: { Logon: { HeartBtInt: 30 } }
+  - recv:
+      NewOrderSingle:
+        ClOrdID: { regex: "^ORD-\\d+$" }
+        # Exactly two entries, in this order. In each entry, sparring checks
+        # only the fields listed here.
+        NoPartyIDs:
+          - PartyID: { regex: "^FIRM-" }
+            PartyRole: EnteringFirm
+            NoPartySubIDs:
+              - { PartySubIDType: Person }    # any trader name
+          - PartyRole: ClientID
+            PartyID: { present }
+    as: order
+  - send: ack
+  - recv: Logout
+  - expect_close

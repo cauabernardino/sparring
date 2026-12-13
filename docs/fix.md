@@ -124,12 +124,12 @@ A repeating group is a list of entries in a message, for example the parties of 
   - recv:
       NewOrderSingle:
         NoPartyIDs:
-          - { PartyID: DESK-7, PartyRole: ExecutingFirm }
+          - { PartyID: FIRM-7, PartyRole: EnteringFirm }
           - { PartyRole: ClientID }           # sparring does not check the other fields
   - send:
       ExecutionReport:
         NoPartyIDs:
-          - { PartyRole: ExecutingFirm, PartyID: DESK-7, PartyIDSource: D }
+          - { PartyRole: ExecutingFirm, PartyID: VENUE-1, PartyIDSource: D }
 ```
 
 **In a `recv`**, the message must have exactly the entries of the list, in the same order. In each entry, sparring checks only the fields that you list. A failure names the entry, from 0:
@@ -154,6 +154,8 @@ More rules:
 - Groups can contain groups: an entry can have a list under a count field of its own.
 - A field that is only in a group must be in an entry of that group. A field in an entry must be part of the entry in the dictionary.
 - A group needs a message type that the dictionary defines.
+
+[`examples/fix44_order_parties/scenario.yaml`](../examples/fix44_order_parties/scenario.yaml) checks the parties of an order, a nested group included. Its acknowledgement copies the entering firm and its trader from the order. Its client has a `--wrong` flag that shows a failure.
 
 ## Captures and templates
 
