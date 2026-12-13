@@ -1160,3 +1160,243 @@ actions:
     assert_eq!(requests, 2, "{report}");
     drop(client);
 }
+
+/// An order with two parties: a NoPartyIDs (453) group.
+const ORDER_WITH_PARTIES: &[(u32, &str)] = &[
+    (11, "ORD-1"),
+    (1, "ACC"),
+    (453, "2"),
+    (448, "DESK-7"),
+    (447, "D"),
+    (452, "1"),
+    (448, "TRADER-9"),
+    (447, "D"),
+    (452, "11"),
+    (55, "BTC-USD"),
+    (54, "1"),
+    (38, "100"),
+    (40, "1"),
+    (60, "20261212-10:00:00"),
+];
+
+/// Logs on, sends `order` and returns what sparring reports.
+async fn play_order(yaml: &str, order: &[(u32, &str)]) -> Report {
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, order).await;
+    let report = run.finished().await;
+    drop(client);
+    report
+}
+
+fn expect_parties(parties: &str) -> String {
+    format!(
+        r#"
+name: parties
+protocol: fix44
+actions:
+  - recv: Logon
+  - recv:
+      NewOrderSingle:
+        ClOrdID: ORD-1
+        NoPartyIDs: {parties}
+        Side: Buy
+"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recv_matches_group_entries_in_order() {
+    let yaml = expect_parties(
+        "[ { PartyID: DESK-7, PartyRole: ExecutingFirm }, { PartyRole: OrderOriginationTrader } ]",
+    );
+    let report = play_order(&yaml, ORDER_WITH_PARTIES).await;
+    assert!(report.passed(), "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_mismatch_names_the_entry() {
+    let yaml =
+        expect_parties("[ { PartyID: DESK-7 }, { PartyID: TRADER-9, PartyRole: ClientID } ]");
+    let (kind, text) = failure(&play_order(&yaml, ORDER_WITH_PARTIES).await);
+    assert_eq!(kind, DetailKind::Mismatch);
+    assert!(
+        text.starts_with(
+            "NewOrderSingle (D) did not match:\n  NoPartyIDs (453)[1] PartyRole (452): \
+             expected 3 (CLIENT_ID); got 11 (ORDER_ORIGINATION_TRADER)\n  received: "
+        ),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_with_another_count_fails() {
+    let yaml = expect_parties("[ { PartyID: DESK-7 } ]");
+    let (_, text) = failure(&play_order(&yaml, ORDER_WITH_PARTIES).await);
+    assert!(
+        text.contains("\n  NoPartyIDs (453): expected 1 entry; got 2\n"),
+        "{text}"
+    );
+
+    let (_, text) = failure(&play_order(&yaml, ORDER).await);
+    assert!(
+        text.contains("\n  NoPartyIDs (453): expected 1 entry; missing\n"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_list_expects_no_entries() {
+    let report = play_order(&expect_parties("[]"), ORDER).await;
+    assert!(report.passed(), "{report}");
+
+    let (_, text) = failure(&play_order(&expect_parties("[]"), ORDER_WITH_PARTIES).await);
+    assert!(
+        text.contains("\n  NoPartyIDs (453): expected 0 entries; got 2\n"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_writes_groups_in_dictionary_order() {
+    let yaml = r#"
+name: send_parties
+protocol: fix44
+actions:
+  - recv: Logon
+  - send:
+      ExecutionReport:
+        ClOrdID: ORD-1
+        NoPartyIDs:
+          - { PartyRole: ExecutingFirm, PartyIDSource: D, PartyID: DESK-7 }
+          - PartyID: TRADER-9
+            NoPartySubIDs:
+              - { PartySubIDType: Person, PartySubID: Jo }
+        Side: Buy
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    let report = client.recv().await;
+    let body: Vec<(u32, &str)> = report
+        .iter()
+        .skip_while(|(tag, _)| *tag != 11)
+        .take_while(|(tag, _)| *tag != 10)
+        .map(|(tag, value)| (*tag, value.as_str()))
+        .collect();
+    assert_eq!(
+        body,
+        [
+            (11, "ORD-1"),
+            (453, "2"),
+            (448, "DESK-7"),
+            (447, "D"),
+            (452, "1"),
+            (448, "TRADER-9"),
+            (802, "1"),
+            (523, "Jo"),
+            (803, "2"),
+            (54, "1"),
+        ]
+    );
+
+    assert!(run.finished().await.passed());
+    drop(client);
+}
+
+const ECHO_PARTY: &str = r#"
+name: echo_party
+protocol: fix44
+actions:
+  - recv: Logon
+  - recv: NewOrderSingle
+    as: order
+  - send:
+      ExecutionReport:
+        ClOrdID: "{{order.ClOrdID}}"
+        NoPartyIDs:
+          - PartyID: "{{order.NoPartyIDs[1].PartyID}}"
+            PartyRole: "{{order.NoPartyIDs[1].452}}"
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_template_reads_a_group_entry() {
+    let (run, address) = start(ECHO_PARTY).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER_WITH_PARTIES).await;
+    let report = client.recv().await;
+    assert_eq!(get(&report, 448), Some("TRADER-9"));
+    assert_eq!(get(&report, 452), Some("11"));
+
+    assert!(run.finished().await.passed());
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_template_on_a_missing_entry_fails_the_send() {
+    let (kind, text) = failure(&play_order(ECHO_PARTY, ORDER).await);
+    assert_eq!(kind, DetailKind::Template);
+    assert_eq!(text, "order has no NoPartyIDs[1].PartyID (448)");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_that_disagrees_with_the_entries_fails() {
+    let yaml = expect_parties("[ { PartyID: DESK-7 }, { PartyID: TRADER-9 } ]");
+    let three = ORDER_WITH_PARTIES
+        .iter()
+        .map(|&(tag, value)| if tag == 453 { (453, "3") } else { (tag, value) })
+        .collect::<Vec<_>>();
+    let (_, text) = failure(&play_order(&yaml, &three).await);
+    assert!(
+        text.contains("\n  NoPartyIDs (453): count 3, but 2 entries start with PartyID (448)\n"),
+        "{text}"
+    );
+
+    // Entries must start with the delimiter, so the codec finds none here.
+    let out_of_order: &[(u32, &str)] = &[
+        (11, "ORD-1"),
+        (453, "1"),
+        (452, "1"),
+        (448, "DESK-7"),
+        (54, "1"),
+    ];
+    let (_, text) = failure(&play_order(&expect_parties("[]"), out_of_order).await);
+    assert!(
+        text.contains("\n  NoPartyIDs (453): count 1, but 0 entries start with PartyID (448)\n"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resend_keeps_the_groups() {
+    let yaml = r#"
+name: resend_parties
+protocol: fix44
+actions:
+  - recv: Logon
+  - send:
+      ExecutionReport:
+        ClOrdID: ORD-1
+        NoPartyIDs: [ { PartyID: DESK-7, PartyRole: ExecutingFirm }, { PartyID: TRADER-9 } ]
+  - recv: Logout
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    let first = client.recv().await;
+    client.send("2", 2, &[(7, "2"), (16, "0")]).await;
+    let resent = client.recv().await;
+    let group = |message: &[(u32, String)]| {
+        message
+            .iter()
+            .skip_while(|(tag, _)| *tag != 453)
+            .take_while(|(tag, _)| *tag != 10)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(get(&resent, 43), Some("Y"));
+    assert_eq!(group(&resent), group(&first));
+    assert_eq!(group(&resent).len(), 4, "{resent:?}");
+    client.send("5", 3, &[]).await;
+
+    assert!(run.finished().await.passed());
+    drop(client);
+}

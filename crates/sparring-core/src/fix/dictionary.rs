@@ -82,15 +82,56 @@ pub(crate) enum Member {
     },
 }
 
-/// Where a field sits in a message's layout.
+impl Member {
+    /// The field's tag, or the group's count field.
+    pub(crate) fn tag(&self) -> u32 {
+        match self {
+            Member::Field(tag) | Member::Group { count: tag, .. } => *tag,
+        }
+    }
+}
+
+/// Where a field sits in a layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Placement {
-    /// A plain field of the message, its header or trailer.
+pub(crate) enum Placement<'d> {
+    /// A plain field of the layout.
     Field,
-    /// A group's count field, or a field inside a group entry.
-    Group,
-    /// Not in the message's layout.
+    /// The count field of a group, with the layout of one entry.
+    Count(&'d [Member]),
+    /// A field inside a group of the layout, with the group's count field.
+    InGroup(u32),
+    /// Not in the layout.
     Unlisted,
+}
+
+/// Where `tag` sits in `layouts`, taken as one layout.
+pub(crate) fn place<'d>(layouts: &[&'d [Member]], tag: u32) -> Placement<'d> {
+    let members = || layouts.iter().flat_map(|layout| layout.iter());
+    for member in members() {
+        match member {
+            Member::Field(field) if *field == tag => return Placement::Field,
+            Member::Group { count, entry } if *count == tag => return Placement::Count(entry),
+            _ => {}
+        }
+    }
+    members()
+        .find_map(|member| match member {
+            Member::Group { count, entry } if contains(entry, tag) => {
+                Some(Placement::InGroup(*count))
+            }
+            _ => None,
+        })
+        .unwrap_or(Placement::Unlisted)
+}
+
+/// The entry layout of the group whose count field is `count`, anywhere in
+/// `layout`.
+fn find_entry(layout: &[Member], count: u32) -> Option<&[Member]> {
+    layout.iter().find_map(|member| match member {
+        Member::Group { count: tag, entry } if *tag == count => Some(entry.as_slice()),
+        Member::Group { entry, .. } => find_entry(entry, count),
+        Member::Field(_) => None,
+    })
 }
 
 fn contains(layout: &[Member], tag: u32) -> bool {
@@ -174,24 +215,17 @@ impl Dictionary {
 
     /// Where `tag` sits in a message with this `body`, header and trailer
     /// included.
-    pub(crate) fn placement(&self, body: &[Member], tag: u32) -> Placement {
-        let layouts = [&self.header[..], body, &self.trailer[..]];
-        for member in layouts.iter().flat_map(|layout| layout.iter()) {
-            match member {
-                Member::Field(field) if *field == tag => return Placement::Field,
-                Member::Group { count, .. } if *count == tag => return Placement::Group,
-                _ => {}
-            }
-        }
-        let in_group = layouts
-            .iter()
-            .flat_map(|layout| layout.iter())
-            .any(|member| matches!(member, Member::Group { entry, .. } if contains(entry, tag)));
-        if in_group {
-            Placement::Group
-        } else {
-            Placement::Unlisted
-        }
+    pub(crate) fn placement<'d>(&'d self, body: &'d [Member], tag: u32) -> Placement<'d> {
+        place(&[&self.header, body, &self.trailer], tag)
+    }
+
+    /// The entry layout of the group whose count field is `count`, from the
+    /// first layout that has it: header, trailer, then the messages.
+    pub(crate) fn group_entry(&self, count: u32) -> Option<&[Member]> {
+        [&self.header, &self.trailer]
+            .into_iter()
+            .chain(self.messages.iter().map(|message| &message.body))
+            .find_map(|layout| find_entry(layout, count))
     }
 
     /// `Side (54)`, or `tag 5001` for fields the dictionary lacks.

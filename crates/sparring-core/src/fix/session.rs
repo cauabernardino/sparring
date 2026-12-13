@@ -11,7 +11,7 @@ use std::{
 use bytes::Bytes;
 
 use crate::fix::{
-    codec::FixMessage,
+    codec::{FixField, FixMessage},
     dictionary::{Dictionary, FixVersion},
 };
 use crate::scenario::SessionConfig;
@@ -430,17 +430,22 @@ fn possible_duplicate(sent: &FixMessage) -> FixMessage {
     let original_time = sent.get(SENDING_TIME).map(Bytes::copy_from_slice);
     let mut fields = Vec::with_capacity(sent.fields.len() + 2);
     for field in &sent.fields {
-        match field.tag {
-            BODY_LENGTH | CHECK_SUM | POSS_DUP_FLAG | ORIG_SENDING_TIME => {}
-            SENDING_TIME => {
-                fields.push((SENDING_TIME, Bytes::from(sending_time(SystemTime::now()))));
-                fields.push((POSS_DUP_FLAG, Bytes::from_static(b"Y")));
-                fields.extend(original_time.clone().map(|time| (ORIG_SENDING_TIME, time)));
+        match (field.depth, field.tag) {
+            (0, BODY_LENGTH | CHECK_SUM | POSS_DUP_FLAG | ORIG_SENDING_TIME) => {}
+            (0, SENDING_TIME) => {
+                let now = Bytes::from(sending_time(SystemTime::now()));
+                fields.push(FixField::plain(SENDING_TIME, now));
+                fields.push(FixField::plain(POSS_DUP_FLAG, Bytes::from_static(b"Y")));
+                fields.extend(
+                    original_time
+                        .clone()
+                        .map(|time| FixField::plain(ORIG_SENDING_TIME, time)),
+                );
             }
-            tag => fields.push((tag, field.value.clone())),
+            _ => fields.push(field.clone()),
         }
     }
-    FixMessage::from_fields(fields)
+    FixMessage { fields }
 }
 
 /// A message the session sends by itself: an answer, or a timer's message.
@@ -485,11 +490,12 @@ impl Reply {
 
 /// Builds an outgoing message: the stamped header (only BeginString and
 /// MsgType without a session), other header fields, then the body. A field the
-/// scenario lists replaces the stamped value.
+/// scenario lists replaces the stamped value. The entries of a group stay
+/// after its count field.
 pub(crate) fn outgoing(
     version: FixVersion,
     msg_type: &str,
-    fields: Vec<(u32, Bytes)>,
+    fields: Vec<FixField>,
     dictionary: &Dictionary,
     session: Option<&mut Session>,
 ) -> FixMessage {
@@ -500,21 +506,40 @@ pub(crate) fn outgoing(
         ),
         (MSG_TYPE, Bytes::copy_from_slice(msg_type.as_bytes())),
     ];
-    let (overrides, rest): (Vec<_>, Vec<_>) = fields
+    // Each field of the message itself, with the entries of its group.
+    let mut units: Vec<Vec<FixField>> = Vec::new();
+    for field in fields {
+        match units.last_mut() {
+            Some(unit) if field.depth > 0 => unit.push(field),
+            _ => units.push(vec![field]),
+        }
+    }
+    let unit_tag = |unit: &Vec<FixField>| unit.first().map(|field| field.tag);
+    let (overrides, rest): (Vec<_>, Vec<_>) = units
         .into_iter()
-        .partition(|(tag, _)| STAMPED.contains(tag));
+        .partition(|unit| unit_tag(unit).is_some_and(|tag| STAMPED.contains(&tag)));
+    let overrides: Vec<(u32, Bytes)> = overrides
+        .into_iter()
+        .flatten()
+        .map(|field| (field.tag, field.value))
+        .collect();
     if let Some(session) = session {
         let given_seq = value_of(&overrides, MSG_SEQ_NUM);
         stamps.extend(session.stamps(given_seq.as_deref()));
     }
     let (other_header, body): (Vec<_>, Vec<_>) = rest
         .into_iter()
-        .partition(|(tag, _)| dictionary.is_header_field(*tag));
+        .partition(|unit| unit_tag(unit).is_some_and(|tag| dictionary.is_header_field(tag)));
     let header = STAMPED.into_iter().filter_map(|tag| {
         let value = value_of(&overrides, tag).or_else(|| value_of(&stamps, tag))?;
-        Some((tag, value))
+        Some(FixField::plain(tag, value))
     });
-    FixMessage::from_fields(header.chain(other_header).chain(body))
+    FixMessage {
+        fields: header
+            .chain(other_header.into_iter().flatten())
+            .chain(body.into_iter().flatten())
+            .collect(),
+    }
 }
 
 /// A field of `message` to send back as it came.

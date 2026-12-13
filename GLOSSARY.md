@@ -32,6 +32,10 @@ _Avoid_: Schema (reserved for SBE), spec
 The protocol layer that sparring runs below the actions of a scenario, on each connection. It writes the headers, counts the sequence numbers, answers logon, logout, heartbeats and test requests, sends heartbeats and test requests on a timer, and recovers from sequence gaps, all by itself. A scenario can turn it off (`session: none`) and do that work with actions.
 _Avoid_: Connection (the TCP link the session runs on)
 
+**Repeating group**:
+A list of entries in a FIX message, for example the parties of an order (`NoPartyIDs`). The **count field** gives the number of entries. Each **entry** is a set of fields that starts with the same field, the **delimiter** (`PartyID`). An entry can contain a repeating group of its own.
+_Avoid_: Array, list, block
+
 **Sequence gap**:
 A jump in the FIX sequence numbers (`MsgSeqNum`) of one side, for example from 4 to 7. The other side asks for the missing messages with a ResendRequest. They come again with `PossDupFlag=Y`, or a gap fill (a SequenceReset with `GapFillFlag=Y`) skips them. The session holds the messages after the gap until their turn comes.
 _Avoid_: Hole, missing range
