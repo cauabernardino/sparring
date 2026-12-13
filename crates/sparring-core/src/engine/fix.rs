@@ -21,12 +21,12 @@ use crate::{
     codec::Codec,
     duration::format_duration,
     fix::{
-        codec::{FixCodec, FixMessage, wire_text},
+        codec::{FixCodec, FixField, FixMessage, wire_text},
         dictionary::{Dictionary, FixVersion},
         heartbeat::{Due, Heartbeats},
         matcher::mismatch,
         session::{Received, Reply, Session, outgoing},
-        spec::{Expected, Outgoing, Value, fill},
+        spec::{Expected, Outgoing, Part, Step, Value, fill},
     },
     report::{DetailKind, Direction, SessionMessage, Status, Warning},
     scenario::{Action, FixSetup, Heartbeat, RecvBody},
@@ -120,22 +120,49 @@ impl FixConnection {
         self.session.is_some() && Session::handles(message.msg_type().unwrap_or_default())
     }
 
-    /// A value to send, with templates filled from the captures.
-    fn fill_value(&self, value: &Value) -> Result<Bytes, Outcome> {
-        let parts = match value {
-            Value::Text(text) => return Ok(Bytes::copy_from_slice(text.as_bytes())),
-            Value::Template(parts) => parts,
+    /// The fields to send, groups flattened after their count field, with
+    /// templates filled from the captures.
+    fn fill_fields(
+        &self,
+        fields: &[(u32, Value)],
+        depth: u8,
+        filled: &mut Vec<FixField>,
+    ) -> Result<(), Outcome> {
+        for (tag, value) in fields {
+            let bytes = match value {
+                Value::Text(text) => Bytes::copy_from_slice(text.as_bytes()),
+                Value::Template(parts) => self.fill_template(parts)?,
+                Value::Group(group) => {
+                    let count = Bytes::from(group.entries.len().to_string());
+                    filled.push(FixField::plain(*tag, count).at(depth));
+                    for entry in &group.entries {
+                        let start = filled.len();
+                        self.fill_fields(entry, depth.saturating_add(1), filled)?;
+                        if let Some(first) = filled.get_mut(start) {
+                            first.starts_entry = true;
+                        }
+                    }
+                    continue;
+                }
+            };
+            filled.push(FixField::plain(*tag, bytes).at(depth));
+        }
+        Ok(())
+    }
+
+    fn fill_template(&self, parts: &[Part]) -> Result<Bytes, Outcome> {
+        let lookup = |capture: &str, path: &[Step], tag| {
+            let mut scope = self.captures.get(capture)?.scope();
+            for step in path {
+                scope = *scope.entries(step.count)?.get(step.index)?;
+            }
+            scope.get(tag)
         };
-        let lookup = |capture: &str, tag| self.captures.get(capture)?.get(tag);
         fill(parts, lookup).map(Bytes::from).map_err(|unfilled| {
             Outcome::with(
                 Status::Failed,
                 DetailKind::Template,
-                format!(
-                    "{} has no {}",
-                    unfilled.capture,
-                    self.dictionary.field_label(unfilled.tag)
-                ),
+                unfilled.describe(&self.dictionary),
             )
         })
     }
@@ -250,7 +277,11 @@ impl FixConnection {
         let message = outgoing(
             self.version,
             reply.msg_type,
-            reply.body,
+            reply
+                .body
+                .into_iter()
+                .map(|(tag, value)| FixField::plain(tag, value))
+                .collect(),
             &self.dictionary,
             self.session.as_mut(),
         );
@@ -276,15 +307,10 @@ impl Connection {
         fix: &mut FixConnection,
         message: &Outgoing,
     ) -> Outcome {
-        let fields = message
-            .fields
-            .iter()
-            .map(|(tag, value)| Ok((*tag, fix.fill_value(value)?)))
-            .collect::<Result<Vec<_>, Outcome>>();
-        let fields = match fields {
-            Ok(fields) => fields,
-            Err(outcome) => return outcome,
-        };
+        let mut fields = Vec::with_capacity(message.fields.len());
+        if let Err(outcome) = fix.fill_fields(&message.fields, 0, &mut fields) {
+            return outcome;
+        }
         let message = outgoing(
             fix.version,
             &message.msg_type,

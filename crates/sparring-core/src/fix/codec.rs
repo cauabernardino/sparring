@@ -39,8 +39,87 @@ pub(crate) struct FixMessage {
 pub(crate) struct FixField {
     pub tag: u32,
     pub value: Bytes,
-    /// Part of a repeating group entry rather than the message itself.
-    pub in_group: bool,
+    /// 0 for a field of the message itself, 1 for a field of a group entry,
+    /// 2 for a field of a group inside that entry, and so on. Groups nested
+    /// deeper than 255 levels stay at 255; no FIX dictionary goes near that.
+    pub depth: u8,
+    /// The first field of a group entry: the delimiter of the entry layout
+    /// of the message that it is in.
+    pub starts_entry: bool,
+}
+
+impl FixField {
+    /// A field of the message itself, not of a group entry.
+    pub(crate) fn plain(tag: u32, value: Bytes) -> FixField {
+        FixField {
+            tag,
+            value,
+            depth: 0,
+            starts_entry: false,
+        }
+    }
+
+    /// The same field, `depth` groups deep.
+    pub(crate) fn at(self, depth: u8) -> FixField {
+        FixField { depth, ..self }
+    }
+}
+
+/// The fields of a message, or of one entry of a repeating group.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Scope<'m> {
+    /// Starts with the fields of this scope. Fields after them, at a lower
+    /// depth, are not part of it.
+    fields: &'m [FixField],
+    depth: u8,
+}
+
+impl<'m> Scope<'m> {
+    /// The first field with `tag` in this scope, not in its groups.
+    pub(crate) fn get(&self, tag: u32) -> Option<&'m [u8]> {
+        self.own_fields()
+            .find(|field| field.tag == tag && field.depth == self.depth)
+            .map(|field| &field.value[..])
+    }
+
+    /// The entries of the group whose count field is `count`, as the codec
+    /// split them. `None` when the count field is missing.
+    pub(crate) fn entries(&self, count: u32) -> Option<Vec<Scope<'m>>> {
+        let at = self
+            .own_fields()
+            .position(|field| field.tag == count && field.depth == self.depth)?;
+        let entry_depth = self.depth.saturating_add(1);
+        let group = &self.fields[at + 1..];
+        let length = group
+            .iter()
+            .position(|field| field.depth < entry_depth)
+            .unwrap_or(group.len());
+        let starts: Vec<usize> = group[..length]
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.depth == entry_depth && field.starts_entry)
+            .map(|(index, _)| index)
+            .collect();
+        let ends = starts.iter().skip(1).copied().chain([length]);
+        Some(
+            starts
+                .iter()
+                .zip(ends)
+                .map(|(&start, end)| Scope {
+                    fields: &group[start..end],
+                    depth: entry_depth,
+                })
+                .collect(),
+        )
+    }
+
+    /// The fields up to the end of this scope.
+    fn own_fields(&self) -> impl Iterator<Item = &'m FixField> {
+        let depth = self.depth;
+        self.fields
+            .iter()
+            .take_while(move |field| field.depth >= depth)
+    }
 }
 
 impl FixMessage {
@@ -49,21 +128,22 @@ impl FixMessage {
         FixMessage {
             fields: fields
                 .into_iter()
-                .map(|(tag, value)| FixField {
-                    tag,
-                    value: value.into(),
-                    in_group: false,
-                })
+                .map(|(tag, value)| FixField::plain(tag, value.into()))
                 .collect(),
         }
     }
 
-    /// The first top-level field with `tag`.
+    /// The fields of the message itself, with a view into its groups.
+    pub(crate) fn scope(&self) -> Scope<'_> {
+        Scope {
+            fields: &self.fields,
+            depth: 0,
+        }
+    }
+
+    /// The first field with `tag` of the message itself, not in a group.
     pub(crate) fn get(&self, tag: u32) -> Option<&[u8]> {
-        self.fields
-            .iter()
-            .find(|field| field.tag == tag && !field.in_group)
-            .map(|field| &field.value[..])
+        self.scope().get(tag)
     }
 
     pub(crate) fn msg_type(&self) -> Option<&[u8]> {
@@ -121,7 +201,8 @@ impl FixCodec {
             fields.push(FixField {
                 tag,
                 value: Bytes::copy_from_slice(&frame[start..end]),
-                in_group: false,
+                depth: 0,
+                starts_entry: false,
             });
             pos = end + 1;
         }
@@ -161,7 +242,7 @@ impl FixCodec {
             index += 1;
             if let Some(entry) = layouts.iter().find_map(|layout| group_entry(layout, tag)) {
                 let count = parse_number(&fields[index - 1].value).unwrap_or(0);
-                index = mark_entries(fields, index, entry, count);
+                index = mark_entries(fields, index, entry, count, 1);
             }
         }
     }
@@ -310,17 +391,18 @@ fn group_entry(layout: &[Member], tag: u32) -> Option<&[Member]> {
     })
 }
 
-/// Marks up to `count` entries of a group starting at `index`, recursing into
-/// nested groups, and returns the index of the first field after them. An
-/// entry starts with the delimiter (its first member) and runs while the tags
-/// belong to it.
+/// Gives `depth` to up to `count` entries of a group starting at `index`,
+/// recursing into nested groups, and returns the index of the first field
+/// after them. An entry starts with the delimiter (its first member) and runs
+/// while the tags belong to it.
 fn mark_entries(
     fields: &mut [FixField],
     mut index: usize,
     entry: &[Member],
     count: usize,
+    depth: u8,
 ) -> usize {
-    let Some(delimiter) = entry.first().map(member_tag) else {
+    let Some(delimiter) = entry.first().map(Member::tag) else {
         return index;
     };
     let mut entries = 0;
@@ -332,28 +414,23 @@ fn mark_entries(
         entries += 1;
         let mut first = true;
         while let Some(field) = fields.get_mut(index) {
-            let Some(member) = entry.iter().find(|member| member_tag(member) == field.tag) else {
+            let Some(member) = entry.iter().find(|member| member.tag() == field.tag) else {
                 break;
             };
             if field.tag == delimiter && !first {
                 break;
             }
+            field.starts_entry = first;
             first = false;
-            field.in_group = true;
+            field.depth = depth;
             index += 1;
             if let Member::Group { entry: nested, .. } = member {
                 let nested_count = parse_number(&fields[index - 1].value).unwrap_or(0);
-                index = mark_entries(fields, index, nested, nested_count);
+                index = mark_entries(fields, index, nested, nested_count, depth.saturating_add(1));
             }
         }
     }
     index
-}
-
-fn member_tag(member: &Member) -> u32 {
-    match member {
-        Member::Field(tag) | Member::Group { count: tag, .. } => *tag,
-    }
 }
 
 fn put_field(out: &mut BytesMut, tag: u32, value: &[u8]) {

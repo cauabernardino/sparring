@@ -70,12 +70,34 @@ fn keeps_group_entries_apart_from_top_level_fields() {
     let top_level: Vec<u32> = order
         .fields
         .iter()
-        .filter(|f| !f.in_group)
+        .filter(|f| f.depth == 0)
         .map(|f| f.tag)
         .collect();
     assert_eq!(top_level, [8, 9, 35, 34, 49, 52, 56, 11, 453, 54, 38, 10]);
     assert_eq!(order.get(448), None, "PartyID only exists inside the group");
     assert_eq!(order.get(54), Some(&b"1"[..]));
+}
+
+// Checksum worked out in Python, as above.
+const ORDER_WITH_NESTED_PARTIES: &str = "8=FIX.4.4|9=130|35=D|34=2|49=CLIENT|52=20261212-10:00:01.000|56=EXCH|11=ORD-1|453=2|448=P1|447=D|452=1|802=1|523=S1|803=1|448=P2|447=D|452=3|54=1|10=043|";
+
+#[test]
+fn reads_group_entries_down_to_nested_groups() {
+    let mut buffer = wire(ORDER_WITH_NESTED_PARTIES);
+    let order = codec().decode(&mut buffer).unwrap().unwrap();
+
+    let parties = order.scope().entries(453).unwrap();
+    assert_eq!(parties.len(), 2);
+    assert_eq!(parties[0].get(448), Some(&b"P1"[..]));
+    assert_eq!(parties[0].get(523), None, "PartySubID is one level deeper");
+    let sub_ids = parties[0].entries(802).unwrap();
+    assert_eq!(sub_ids.len(), 1);
+    assert_eq!(sub_ids[0].get(803), Some(&b"1"[..]));
+    assert_eq!(parties[1].get(448), Some(&b"P2"[..]));
+    assert_eq!(parties[1].get(452), Some(&b"3"[..]));
+    assert!(parties[1].entries(802).is_none());
+    assert_eq!(order.get(54), Some(&b"1"[..]));
+    assert!(order.scope().entries(78).is_none(), "no NoAllocs group");
 }
 
 #[test]

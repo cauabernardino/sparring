@@ -7,8 +7,8 @@ use regex::Regex;
 
 use super::*;
 use crate::fix::{
-    dictionary::{Field, Member, Placement},
-    spec::{FieldSpec, Matcher, Part, Rule},
+    dictionary::{Field, Member, Placement, place},
+    spec::{FieldSpec, Group, Matcher, Part, Rule, Step},
 };
 
 const SESSION_KEYS: &[&str] = &[
@@ -26,6 +26,13 @@ struct MessageType<'d> {
     msg_type: String,
     /// The dictionary's layout for it; `None` for custom types.
     body: Option<&'d [Member]>,
+}
+
+/// Where the fields of a map go: a message, or an entry of a group.
+#[derive(Clone, Copy)]
+enum Layout<'a> {
+    Message(&'a MessageType<'a>),
+    Entry { count: u32, entry: &'a [Member] },
 }
 
 /// Longest `MsgType` accepted for a type the dictionary doesn't define.
@@ -231,12 +238,15 @@ impl Parser<'_> {
         let fields = field_nodes
             .into_iter()
             .flatten()
-            .filter_map(|(key, value)| self.field_spec(key, value, &message, &dictionary))
+            .filter_map(|(key, value)| {
+                self.field_spec(key, value, Layout::Message(&message), &dictionary)
+            })
             .collect();
         Some(Arc::new(FixSpec {
             name: message.name,
             msg_type: message.msg_type,
             fields,
+            dictionary,
         }))
     }
 
@@ -304,36 +314,108 @@ impl Parser<'_> {
         None
     }
 
-    /// One `Field: value` entry, checked against the message's layout.
+    /// One `Field: value` entry, checked against its layout. A list under a
+    /// count field is a group.
     fn field_spec(
         &mut self,
         key: &MarkedYaml,
         value: &MarkedYaml,
-        message: &MessageType,
+        layout: Layout,
         dictionary: &Dictionary,
     ) -> Option<FieldSpec> {
         let (tag, field) = self.field_key(key, dictionary)?;
         let label = dictionary.field_label(tag);
-        match message.body.map(|body| dictionary.placement(body, tag)) {
-            Some(Placement::Group) => {
-                self.error(key, "repeating groups are not supported yet");
+        let is_list = matches!(value.data, YamlData::Sequence(_));
+        let placement = match layout {
+            Layout::Message(message) => match message.body {
+                Some(body) => dictionary.placement(body, tag),
+                None if is_list => {
+                    self.error(value, "groups need a message type from the dictionary");
+                    return None;
+                }
+                None => Placement::Field,
+            },
+            Layout::Entry { count, entry } => match place(&[entry], tag) {
+                Placement::Unlisted => {
+                    let group = dictionary.field_label(count);
+                    self.error(key, format!("{label} is not part of a {group} entry"));
+                    return None;
+                }
+                placement => placement,
+            },
+        };
+
+        if let YamlData::Sequence(items) = &value.data {
+            let Placement::Count(entry) = placement else {
+                self.error(value, format!("{label} is not a repeating group"));
+                return None;
+            };
+            let group = self.group(tag, items, entry, dictionary)?;
+            return Some(FieldSpec {
+                tag,
+                rule: Rule::Group(group),
+                at: position(value),
+                counts_a_group: true,
+            });
+        }
+        match (placement, layout) {
+            (Placement::InGroup(count), _) => {
+                let group = dictionary.field_label(count);
+                self.error(key, format!("{label} belongs in an entry of {group}"));
                 return None;
             }
-            Some(Placement::Unlisted) => {
+            (Placement::Unlisted, Layout::Message(message)) => {
                 let at = self.location(key);
                 self.warnings.push(Warning::new(format!(
                     "{at}{label} is not part of {} in the dictionary",
                     message.name
                 )));
             }
-            Some(Placement::Field) | None => {}
+            _ => {}
         }
         let rule = self.rule(value, field, &label, dictionary)?;
         Some(FieldSpec {
             tag,
             rule,
             at: position(value),
+            counts_a_group: matches!(placement, Placement::Count(_)),
         })
+    }
+
+    /// The entries of the group whose count field is `count`. Their fields
+    /// are put in the dictionary order of `entry`.
+    fn group(
+        &mut self,
+        count: u32,
+        items: &[MarkedYaml],
+        entry: &[Member],
+        dictionary: &Dictionary,
+    ) -> Option<Group<FieldSpec>> {
+        let label = dictionary.field_label(count);
+        let Some(delimiter) = entry.first().map(Member::tag) else {
+            let at = items.first();
+            self.error_at(
+                at.and_then(position),
+                format!("the dictionary defines no fields for {label}"),
+            );
+            return None;
+        };
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            let YamlData::Mapping(map) = &item.data else {
+                self.error(item, format!("each {label} entry must be a map of fields"));
+                continue;
+            };
+            let mut fields: Vec<FieldSpec> = map
+                .iter()
+                .filter_map(|(key, value)| {
+                    self.field_spec(key, value, Layout::Entry { count, entry }, dictionary)
+                })
+                .collect();
+            fields.sort_by_key(|field| entry.iter().position(|member| member.tag() == field.tag));
+            entries.push(fields);
+        }
+        Some(Group { delimiter, entries })
     }
 
     /// A message type named on its own (`recv: Logout`), with no fields listed.
@@ -346,6 +428,7 @@ impl Parser<'_> {
             name: message.name.clone(),
             msg_type: message.msg_type.clone(),
             fields: Vec::new(),
+            dictionary: Arc::clone(&fix.dictionary),
         }))
     }
 
@@ -553,9 +636,10 @@ fn template(text: &str, dictionary: &Dictionary) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
-/// `capture.Field` (or `capture.38`) from inside `{{ }}`.
+/// `capture.Field` (or `capture.38`), or `capture.Group[i].Field`, from
+/// inside `{{ }}`.
 fn captured(inner: &str, dictionary: &Dictionary) -> Result<Part, String> {
-    let Some((capture, field)) = inner
+    let Some((capture, reference)) = inner
         .split_once('.')
         .filter(|(capture, _)| is_identifier(capture))
     else {
@@ -563,21 +647,57 @@ fn captured(inner: &str, dictionary: &Dictionary) -> Result<Part, String> {
             "'{{{{{inner}}}}}' must look like '{{{{capture.Field}}}}'"
         ));
     };
-    let tag = match field.parse::<u32>() {
-        Ok(tag) => tag,
-        Err(_) => {
-            let Some(found) = dictionary.field(field) else {
-                let known: Vec<&str> = dictionary.field_names().collect();
-                let hint = did_you_mean(field, &known);
-                return Err(format!(
-                    "unknown field '{field}' in '{{{{{inner}}}}}'{hint}"
-                ));
-            };
-            found.tag
-        }
+    let (groups, field) = match reference.rsplit_once('.') {
+        Some((groups, field)) => (Some(groups), field),
+        None => (None, reference),
     };
+    let path = groups
+        .into_iter()
+        .flat_map(|groups| groups.split('.'))
+        .map(|step| group_step(step, inner, dictionary))
+        .collect::<Result<_, _>>()?;
     Ok(Part::Captured {
         capture: capture.to_owned(),
-        tag,
+        path,
+        tag: field_tag(field, inner, dictionary)?,
     })
+}
+
+/// `NoPartyIDs[1]` in a template: a group of the dictionary and an entry.
+/// One count field can have other entry layouts in other messages, so the
+/// codec splits the entries of the captured message at run time.
+fn group_step(step: &str, inner: &str, dictionary: &Dictionary) -> Result<Step, String> {
+    let (name, index) = match step.strip_suffix(']').and_then(|step| step.split_once('[')) {
+        Some((name, index)) => (name, index.parse::<usize>().ok()),
+        None => (step, None),
+    };
+    let count = field_tag(name, inner, dictionary)?;
+    if dictionary.group_entry(count).is_none() {
+        return Err(format!(
+            "'{name}' in '{{{{{inner}}}}}' is not a repeating group"
+        ));
+    }
+    let Some(index) = index else {
+        return Err(format!(
+            "'{step}' in '{{{{{inner}}}}}' needs an entry, like {name}[0]"
+        ));
+    };
+    Ok(Step { count, index })
+}
+
+/// A field in a template, by dictionary name or tag number.
+fn field_tag(field: &str, inner: &str, dictionary: &Dictionary) -> Result<u32, String> {
+    if let Ok(tag) = field.parse::<u32>() {
+        return Ok(tag);
+    }
+    match dictionary.field(field) {
+        Some(found) => Ok(found.tag),
+        None => {
+            let known: Vec<&str> = dictionary.field_names().collect();
+            let hint = did_you_mean(field, &known);
+            Err(format!(
+                "unknown field '{field}' in '{{{{{inner}}}}}'{hint}"
+            ))
+        }
+    }
 }

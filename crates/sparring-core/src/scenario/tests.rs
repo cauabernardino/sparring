@@ -414,6 +414,7 @@ fn expects(action: &Action) -> (&Expected, Vec<(u32, String)>) {
                 Expect::Matching(Matcher::OneOf(values)) => format!("one of {values:?}"),
                 Expect::Matching(Matcher::Present) => "present".to_owned(),
                 Expect::Matching(Matcher::Absent) => "absent".to_owned(),
+                Expect::Group(group) => format!("{} entries", group.entries.len()),
             };
             (*tag, shown)
         })
@@ -437,6 +438,7 @@ fn sends(action: &Action) -> (&Outgoing, Vec<(u32, String)>) {
             let shown = match value {
                 Value::Text(text) => format!("= {text}"),
                 Value::Template(parts) => format!("template {parts:?}"),
+                Value::Group(group) => format!("{} entries", group.entries.len()),
             };
             (*tag, shown)
         })
@@ -487,7 +489,7 @@ fn loads_a_fix_scenario() {
             (150, "= 0".to_owned()),
             (
                 11,
-                r#"template [Captured { capture: "order", tag: 11 }]"#.to_owned()
+                r#"template [Captured { capture: "order", path: [], tag: 11 }]"#.to_owned()
             ),
             (6, "= 100.50".to_owned()),
         ]
@@ -532,7 +534,6 @@ actions:
             "11:22: invalid regex: regex parse error:\n    (\n    ^\nerror: unclosed group",
             "12:19: unknown matcher 'gt'",
             "13:11: Text (58) needs a value; write '{ absent }' to expect it missing",
-            "14:7: repeating groups are not supported yet",
             "16:14: unknown field 'Prise' in '{{order.Prise}}', did you mean 'Price'?",
             "19:13: unknown message type 'NewOrderSingel', did you mean 'NewOrderSingle'?",
             "20:11: recv of raw message 'garbled' is not supported with protocol fix44; describe it by fields",
@@ -540,6 +541,7 @@ actions:
             "22:37: matchers work in recv only",
             "24:5: 'send' has no 'as'",
             "15:15: no earlier recv captures a message 'as: nope'",
+            "14:19: write NoPartyIDs (453) as a list of entries",
         ]
     );
 }
@@ -598,7 +600,7 @@ actions:
         sends(&scenario.actions[1]).1,
         [(
             17,
-            r#"template [Text("EX-"), Captured { capture: "order", tag: 11 }, Text("-"), Captured { capture: "order", tag: 38 }]"#
+            r#"template [Text("EX-"), Captured { capture: "order", path: [], tag: 11 }, Text("-"), Captured { capture: "order", path: [], tag: 38 }]"#
                 .to_owned()
         )]
     );
@@ -715,6 +717,106 @@ actions:
         [
             "4:21: 'next_out_seq_num' must be a whole number of 1 or more, found 0",
             "5:20: 'next_in_seq_num' must be a whole number of 1 or more, found 'five'",
+        ]
+    );
+}
+
+#[test]
+fn group_entries_are_sent_in_dictionary_order() {
+    let scenario = load(
+        r#"
+protocol: fix44
+actions:
+  - send:
+      ExecutionReport:
+        NoPartyIDs:
+          - { PartyRole: ExecutingFirm, PartyID: DESK-7 }
+          - PartyID: ACC-1
+            NoPartySubIDs: [ { PartySubIDType: Firm, PartySubID: S1 } ]
+"#,
+    );
+    let Action::Send {
+        body: SendBody::Fix(outgoing),
+        ..
+    } = &scenario.actions[0]
+    else {
+        panic!("not a FIX send");
+    };
+    let [(453, Value::Group(parties))] = outgoing.fields.as_slice() else {
+        panic!("{:?}", outgoing.fields);
+    };
+    assert_eq!(parties.delimiter, 448);
+    let tags = |entry: &[(u32, Value)]| entry.iter().map(|(tag, _)| *tag).collect::<Vec<_>>();
+    assert_eq!(tags(&parties.entries[0]), [448, 452]);
+    assert_eq!(tags(&parties.entries[1]), [448, 802]);
+    let Value::Group(sub_ids) = &parties.entries[1][1].1 else {
+        panic!("NoPartySubIDs is not a group");
+    };
+    assert_eq!(sub_ids.delimiter, 523);
+    assert_eq!(tags(&sub_ids.entries[0]), [523, 803]);
+}
+
+#[test]
+fn reports_every_group_error_with_its_position() {
+    let errors = errors(
+        r#"
+protocol: fix44
+messages:
+  custom: { U1: { 453: [ { 448: X } ] } }
+actions:
+  - recv:
+      NewOrderSingle:
+        ClOrdID: [ { Side: Buy } ]
+        PartyID: X
+        NoPartyIDs:
+          - { Side: Buy }
+          - just-text
+  - send:
+      ExecutionReport:
+        NoPartyIDs: 2
+  - send: { ExecutionReport: { NoPartyIDs: [ { PartyRole: ClientID } ] } }
+  - send: { ExecutionReport: { NoPartyIDs: [] } }
+  - send: custom
+"#,
+    );
+    assert_eq!(
+        errors,
+        [
+            "4:24: groups need a message type from the dictionary",
+            "8:18: ClOrdID (11) is not a repeating group",
+            "9:9: PartyID (448) belongs in an entry of NoPartyIDs (453)",
+            "11:15: Side (54) is not part of a NoPartyIDs (453) entry",
+            "12:13: each NoPartyIDs (453) entry must be a map of fields",
+            "15:21: write NoPartyIDs (453) as a list of entries",
+            "16:44: each NoPartyIDs (453) entry needs PartyID (448), its first field",
+            "17:44: leave NoPartyIDs (453) out to send no entries",
+        ]
+    );
+}
+
+#[test]
+fn templates_name_group_steps() {
+    let errors = errors(
+        r#"
+protocol: fix44
+actions:
+  - recv: NewOrderSingle
+    as: order
+  - send:
+      ExecutionReport:
+        ClOrdID: "{{order.ClOrdID[0].Side}}"
+        Text: "{{order.NoPartyIDs.PartyID}}"
+        Symbol: "{{order.NoPartyIDs[x].PartyID}}"
+        Account: "{{order.NoPartyIDs[0].Nope}}"
+"#,
+    );
+    assert_eq!(
+        errors,
+        [
+            "8:18: 'ClOrdID' in '{{order.ClOrdID[0].Side}}' is not a repeating group",
+            "9:15: 'NoPartyIDs' in '{{order.NoPartyIDs.PartyID}}' needs an entry, like NoPartyIDs[0]",
+            "10:17: 'NoPartyIDs[x]' in '{{order.NoPartyIDs[x].PartyID}}' needs an entry, like NoPartyIDs[0]",
+            "11:18: unknown field 'Nope' in '{{order.NoPartyIDs[0].Nope}}', did you mean 'Scope'?",
         ]
     );
 }

@@ -116,6 +116,45 @@ NewOrderSingle (D) did not match:
   received: 8=FIX.4.4|9=142|35=D|49=CLIENT|56=EXCH|34=2|…|10=201|
 ```
 
+## Repeating groups
+
+A repeating group is a list of entries in a message, for example the parties of an order. Write a group under its count field (`NoPartyIDs`), as a list. Each entry is a map of fields, like the fields of a message:
+
+```yaml
+  - recv:
+      NewOrderSingle:
+        NoPartyIDs:
+          - { PartyID: DESK-7, PartyRole: ExecutingFirm }
+          - { PartyRole: ClientID }           # sparring does not check the other fields
+  - send:
+      ExecutionReport:
+        NoPartyIDs:
+          - { PartyRole: ExecutingFirm, PartyID: DESK-7, PartyIDSource: D }
+```
+
+**In a `recv`**, the message must have exactly the entries of the list, in the same order. In each entry, sparring checks only the fields that you list. A failure names the entry, from 0:
+
+```text
+NewOrderSingle (D) did not match:
+  NoPartyIDs (453)[1] PartyRole (452): expected 3 (CLIENT_ID); got 11 (ORDER_ORIGINATION_TRADER)
+```
+
+| Write | The group matches when |
+|---|---|
+| a list of entries | it has as many entries as the list, and each entry matches its item |
+| `NoPartyIDs: []` | it has no entries |
+| `NoPartyIDs: 2`, or a matcher | the count field matches, as a plain field |
+
+The count field must also agree with the entries that follow it. An entry starts with the first field of the entry in the dictionary (the delimiter, `PartyID` here). If the count and the entries do not agree, the `recv` fails: `NoPartyIDs (453): count 3, but 2 entries start with PartyID (448)`.
+
+**In a `send`**, sparring writes the count field and then the entries. In each entry, it writes the fields in the order of the dictionary, so the first field of the entry (the delimiter, `PartyID` here) comes first. Each entry must have that first field. To send no entries, do not write the group.
+
+More rules:
+
+- Groups can contain groups: an entry can have a list under a count field of its own.
+- A field that is only in a group must be in an entry of that group. A field in an entry must be part of the entry in the dictionary.
+- A group needs a message type that the dictionary defines.
+
 ## Captures and templates
 
 Add `as: name` to a `recv` to keep the received message. This is a **capture**. A later `send` can read its fields with `{{name.Field}}`, by field name or by tag number. This is a **template**. A value can have text and templates together:
@@ -131,7 +170,8 @@ Add `as: name` to a `recv` to keep the received message. This is a **capture**. 
 ```
 
 - A template must read a capture from an earlier action. sparring checks this when it loads the scenario.
-- If the captured message does not have the field, the `send` fails: `order has no OrderQty (38)`.
+- To read a field in a group entry, give the group and the entry, from 0: `{{order.NoPartyIDs[1].PartyID}}`. Groups in entries work the same way: `{{order.NoLegs[0].NoLegStipulations[1].LegStipulationValue}}`.
+- If the captured message does not have the field or the entry, the `send` fails: `order has no OrderQty (38)`, `order has no NoPartyIDs[1].PartyID (448)`.
 - You can use templates only in a `send`, and matchers only in a `recv`.
 
 [`examples/fix44_order_lifecycle/scenario.yaml`](../examples/fix44_order_lifecycle/scenario.yaml) copies values through an order, its fills and its cancel.
@@ -351,6 +391,6 @@ The full example is [`examples/fix44_scripted_session/scenario.yaml`](../example
 
 sparring does not support these items yet:
 
-- Repeating groups in scenarios. sparring decodes received messages with groups correctly, but a group field in a scenario is an error.
+- A template that copies a full repeating group. Copy the fields one by one (`{{order.NoPartyIDs[0].PartyID}}`).
 - `NextExpectedMsgSeqNum (789)` on Logon.
 - Reject messages. Where a real venue sends a Reject, the session fails the connection.
