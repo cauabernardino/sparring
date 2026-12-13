@@ -11,7 +11,13 @@ use crate::fix::{
     spec::{FieldSpec, Matcher, Part, Rule},
 };
 
-const SESSION_KEYS: &[&str] = &["sender_comp_id", "target_comp_id", "heartbeat"];
+const SESSION_KEYS: &[&str] = &[
+    "sender_comp_id",
+    "target_comp_id",
+    "heartbeat",
+    "next_out_seq_num",
+    "next_in_seq_num",
+];
 const MATCHERS: &[&str] = &["regex", "one_of", "present", "absent"];
 
 /// A message type a field map names.
@@ -117,7 +123,10 @@ impl Parser<'_> {
             _ => {
                 self.error(
                     node,
-                    "'session' must be 'none' or a map with sender_comp_id, target_comp_id and heartbeat",
+                    format!(
+                        "'session' must be 'none' or a map with these keys: {}",
+                        SESSION_KEYS.join(", ")
+                    ),
                 );
                 return Some(SessionConfig::default());
             }
@@ -135,6 +144,14 @@ impl Parser<'_> {
                     if let Some(heartbeat) = self.heartbeat(value) {
                         session.heartbeat = heartbeat;
                     }
+                    continue;
+                }
+                "next_out_seq_num" => {
+                    session.next_out_seq_num = self.seq_num(name, value);
+                    continue;
+                }
+                "next_in_seq_num" => {
+                    session.next_in_seq_num = self.seq_num(name, value);
                     continue;
                 }
                 other => {
@@ -168,6 +185,23 @@ impl Parser<'_> {
         self.error(
             node,
             format!("'heartbeat' must be on or off, found {found}"),
+        );
+        None
+    }
+
+    /// A MsgSeqNum to start from: a whole number of 1 or more.
+    fn seq_num(&mut self, name: &str, node: &MarkedYaml) -> Option<u64> {
+        let found = match &node.data {
+            YamlData::Value(Scalar::Integer(n)) => match u64::try_from(*n) {
+                Ok(seq) if seq >= 1 => return Some(seq),
+                _ => n.to_string(),
+            },
+            YamlData::Value(Scalar::String(text)) => format!("'{text}'"),
+            _ => describe(node).to_owned(),
+        };
+        self.error(
+            node,
+            format!("'{name}' must be a whole number of 1 or more, found {found}"),
         );
         None
     }

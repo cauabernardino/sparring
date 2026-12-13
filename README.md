@@ -2,7 +2,7 @@
 
 A sparring partner for network clients. You describe a protocol session in YAML. sparring plays the other side, usually the exchange or the server, and checks what your client does. Use it from the command line in CI, or in your Python and Rust tests.
 
-- **FIX 4.2, 4.4 and 5.0 SP2** by field name. Matchers check the fields, captures copy values from the client, and a built-in session does headers, sequence numbers, logon and heartbeats.
+- **FIX 4.2, 4.4 and 5.0 SP2** by field name. Matchers check the fields, captures copy values from the client, and a built-in session does headers, sequence numbers and resends, logon and heartbeats.
 - **All TCP protocols** byte for byte, text or binary.
 - **Made for CI**: scenarios that always give the same result, exit codes, JUnit reports and clear failures.
 

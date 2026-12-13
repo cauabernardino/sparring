@@ -25,7 +25,7 @@ use crate::{
         dictionary::{Dictionary, FixVersion},
         heartbeat::{Due, Heartbeats},
         matcher::mismatch,
-        session::{Reply, Session, outgoing},
+        session::{Received, Reply, Session, outgoing},
         spec::{Expected, Outgoing, Value, fill},
     },
     report::{DetailKind, Direction, SessionMessage, Status, Warning},
@@ -43,6 +43,11 @@ pub(super) struct FixConnection {
     heartbeats: Heartbeats,
     /// Messages for the actions, in arrival order.
     inbox: VecDeque<FixMessage>,
+    /// Bytes the session sends by itself, in order, not written yet.
+    outbox: Vec<BytesMut>,
+    /// Where a ResendRequest starts that must wait for the Logon reply,
+    /// because a `recv` took a Logon that came before its turn.
+    resend_after_logon_reply: Option<u64>,
     /// How the client ended the connection, once it has.
     client_gone: Option<Outcome>,
     captures: HashMap<String, FixMessage>,
@@ -66,6 +71,8 @@ impl FixConnection {
                 .map_or(Heartbeat::Off, |config| config.heartbeat),
             heartbeats: Heartbeats::default(),
             inbox: VecDeque::new(),
+            outbox: Vec::new(),
+            resend_after_logon_reply: None,
             client_gone: None,
             captures: HashMap::new(),
             run_started,
@@ -133,33 +140,68 @@ impl FixConnection {
         })
     }
 
-    /// Checks the header of a message when it arrives, and decides who gets it.
-    /// The actions get it through the inbox. Or the session takes it, logs it
-    /// and may answer it. A session message goes to the actions only when the
-    /// assertion that reads it is a `recv` for its type. `upcoming` is the
-    /// current action and the actions after it.
-    fn route(
-        &mut self,
-        message: FixMessage,
-        upcoming: &[Action],
-    ) -> Result<Option<Reply>, Outcome> {
+    /// Checks the header of a message when it arrives and puts it in
+    /// sequence. Each message that is now in sequence goes to `route`. What
+    /// the session sends goes to the outbox.
+    fn arrive(&mut self, message: FixMessage, upcoming: &[Action]) -> Result<(), Outcome> {
         self.heartbeats.received(Instant::now());
-        let msg_type = message.msg_type().unwrap_or_default();
-        if Session::is_logout(msg_type) {
+        if Session::is_logout(message.msg_type().unwrap_or_default()) {
             self.heartbeats.stop();
         }
         let Some(session) = self.session.as_mut() else {
             self.inbox.push_back(message);
-            return Ok(None);
+            return Ok(());
         };
-        if let Err(problem) = session.receive(&message, &self.dictionary) {
-            return Err(Outcome::with(
-                Status::Failed,
-                DetailKind::Session,
-                format!("{problem}\n  received: {message}"),
-            ));
+        let received_line = format!("  received: {message}");
+        let received = match session.receive(message, &self.dictionary) {
+            Ok(received) => received,
+            Err(refusal) => {
+                if let Some(text) = refusal.logout {
+                    self.queue_reply(Reply::logout(text));
+                }
+                return Err(session_failure(format!(
+                    "{}\n{received_line}",
+                    refusal.problem
+                )));
+            }
+        };
+        match received {
+            Received::InSequence(ready) => {
+                for message in ready {
+                    self.route(message, upcoming)?;
+                }
+            }
+            Received::Held { now, resend_from } => {
+                let logon_for_actions = match now {
+                    Some(message) => {
+                        let is_logon = Session::is_logon(message.msg_type().unwrap_or_default());
+                        self.route(message, upcoming)? && is_logon
+                    }
+                    None => false,
+                };
+                // The Logon reply must go out before the ResendRequest.
+                match resend_from {
+                    Some(from) if logon_for_actions => {
+                        self.resend_after_logon_reply = Some(from);
+                    }
+                    Some(from) => self.queue_reply(Reply::resend_request(from)),
+                    None => {}
+                }
+            }
+            Received::Duplicate(message) => {
+                self.log(Direction::In, &message, message.to_string());
+            }
         }
+        Ok(())
+    }
 
+    /// Decides who gets a message that is in sequence. The actions get it
+    /// through the inbox. Or the session takes it, logs it and may answer it.
+    /// A session message goes to the actions only when the assertion that
+    /// reads it is a `recv` for its type. `upcoming` is the current action and
+    /// the actions after it. Returns whether the actions got it.
+    fn route(&mut self, message: FixMessage, upcoming: &[Action]) -> Result<bool, Outcome> {
+        let msg_type = message.msg_type().unwrap_or_default();
         // Each message in the inbox goes to one assertion before this one.
         let reader = upcoming
             .iter()
@@ -172,16 +214,39 @@ impl FixConnection {
         );
         if !Session::handles(msg_type) || asked_for {
             self.inbox.push_back(message);
-            return Ok(None);
+            return Ok(true);
         }
-        let reply = session.reply(&message);
         self.log(Direction::In, &message, message.to_string());
-        Ok(reply)
+        self.answer(&message)?;
+        Ok(false)
     }
 
-    /// Builds a message that the session sends by itself, and logs it as
-    /// session traffic.
-    fn session_bytes(&mut self, reply: Reply) -> BytesMut {
+    /// Puts the session's answer to a message in the outbox, if it has one.
+    /// A ResendRequest gets the messages it asks for again.
+    fn answer(&mut self, message: &FixMessage) -> Result<(), Outcome> {
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        let msg_type = message.msg_type().unwrap_or_default();
+        if Session::is_resend_request(msg_type) {
+            let resent = session.resend(message).map_err(session_failure)?;
+            for message in resent {
+                self.queue_message(&message);
+            }
+        } else if let Some(reply) = session.reply(message) {
+            self.queue_reply(reply);
+        }
+        if Session::is_logon(msg_type) {
+            if let Some(from) = self.resend_after_logon_reply.take() {
+                self.queue_reply(Reply::resend_request(from));
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a message that the session sends by itself and puts it in the
+    /// outbox.
+    fn queue_reply(&mut self, reply: Reply) {
         let message = outgoing(
             self.version,
             reply.msg_type,
@@ -189,10 +254,20 @@ impl FixConnection {
             &self.dictionary,
             self.session.as_mut(),
         );
-        let bytes = self.encode_sent(&message);
-        self.log(Direction::Out, &message, wire_text(&bytes));
-        bytes
+        self.queue_message(&message);
     }
+
+    /// Encodes a session message, logs it as session traffic and puts it in
+    /// the outbox.
+    fn queue_message(&mut self, message: &FixMessage) {
+        let bytes = self.encode_sent(message);
+        self.log(Direction::Out, message, wire_text(&bytes));
+        self.outbox.push(bytes);
+    }
+}
+
+fn session_failure(text: String) -> Outcome {
+    Outcome::with(Status::Failed, DetailKind::Session, text)
 }
 
 impl Connection {
@@ -217,6 +292,9 @@ impl Connection {
             &fix.dictionary,
             fix.session.as_mut(),
         );
+        if let Some(session) = fix.session.as_mut() {
+            session.record(&message);
+        }
         let bytes = fix.encode_sent(&message);
         self.send_raw_fix(fix, &bytes).await
     }
@@ -260,15 +338,9 @@ impl Connection {
 
         // A session message the scenario asked for: the session answers it
         // once it has passed.
-        if let Some(reply) = fix
-            .session
-            .as_ref()
-            .and_then(|session| session.reply(&message))
-        {
-            let bytes = fix.session_bytes(reply);
-            if let Err(outcome) = self.write_fix(fix, &bytes).await {
-                return outcome;
-            }
+        let answered = fix.answer(&message);
+        if let Err(outcome) = self.flush(fix).await.and(answered) {
+            return outcome;
         }
         if let Some(name) = capture {
             fix.captures.insert(name.to_owned(), message);
@@ -405,10 +477,11 @@ impl Connection {
                     ));
                 }
             };
-            if let Some(reply) = fix.route(message, upcoming)? {
-                let bytes = fix.session_bytes(reply);
-                self.write_fix(fix, &bytes).await?;
-            }
+            // A failed arrival can still have a Logout to send first.
+            let arrived = fix.arrive(message, upcoming);
+            let flushed = self.flush(fix).await;
+            arrived?;
+            flushed?;
         }
     }
 
@@ -423,10 +496,10 @@ impl Connection {
                 after,
                 test_request,
             }) => {
-                let bytes = fix.session_bytes(Reply::logout("heartbeat timeout"));
+                fix.queue_reply(Reply::logout("heartbeat timeout"));
                 // The timeout is the failure to report, also when the client
                 // can no longer read the Logout.
-                let _ = self.write_fix(fix, &bytes).await;
+                let _ = self.flush(fix).await;
                 let unanswered = test_request
                     .map(|id| format!("; no answer to TestRequest {id}"))
                     .unwrap_or_default();
@@ -440,8 +513,16 @@ impl Connection {
                 ));
             }
         };
-        let bytes = fix.session_bytes(reply);
-        self.write_fix(fix, &bytes).await
+        fix.queue_reply(reply);
+        self.flush(fix).await
+    }
+
+    /// Writes what the session put in the outbox, in order.
+    async fn flush(&mut self, fix: &mut FixConnection) -> Result<(), Outcome> {
+        for bytes in std::mem::take(&mut fix.outbox) {
+            self.write_fix(fix, &bytes).await?;
+        }
+        Ok(())
     }
 
     /// Writes bytes and resets the heartbeat timer.

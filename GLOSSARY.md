@@ -29,8 +29,12 @@ The definition of one FIX version that sparring uses to read and write messages:
 _Avoid_: Schema (reserved for SBE), spec
 
 **Session**:
-The protocol layer that sparring runs below the actions of a scenario, on each connection. It writes the headers, counts the sequence numbers, answers logon, logout, heartbeats and test requests, and sends heartbeats and test requests on a timer, all by itself. A scenario can turn it off (`session: none`) and do that work with actions.
+The protocol layer that sparring runs below the actions of a scenario, on each connection. It writes the headers, counts the sequence numbers, answers logon, logout, heartbeats and test requests, sends heartbeats and test requests on a timer, and recovers from sequence gaps, all by itself. A scenario can turn it off (`session: none`) and do that work with actions.
 _Avoid_: Connection (the TCP link the session runs on)
+
+**Sequence gap**:
+A jump in the FIX sequence numbers (`MsgSeqNum`) of one side, for example from 4 to 7. The other side asks for the missing messages with a ResendRequest. They come again with `PossDupFlag=Y`, or a gap fill (a SequenceReset with `GapFillFlag=Y`) skips them. The session holds the messages after the gap until their turn comes.
+_Avoid_: Hole, missing range
 
 **Matcher**:
 A rule, other than equality, for a field in an expected message: a regular expression, a set of permitted values, present or absent.

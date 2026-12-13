@@ -403,22 +403,35 @@ async fn the_session_answers_test_requests_and_skips_heartbeats() {
     );
 }
 
+/// PossDupFlag and OrigSendingTime, for a message the client sends again.
+const RESENT: &[(u32, &str)] = &[(43, "Y"), (122, "20261212-09:59:59.000")];
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_logon_sets_the_incoming_sequence_and_gaps_fail() {
+async fn a_gap_from_the_client_gets_a_resend_request() {
     let (run, address) = start(LOGON_THEN_ORDER).await;
     let mut client = Client::connect(address, "FIX.4.4").await;
     client.send("A", 7, &[(108, "30")]).await;
     client.recv().await;
-    client.send("D", 9, ORDER).await;
+    client.send("0", 9, &[]).await;
 
-    let (kind, text) = failure(&run.finished().await);
-    assert_eq!(kind, DetailKind::Session);
-    assert!(
-        text.starts_with(
-            "MsgSeqNum 9, expected 8 (sequence gaps are not supported yet)\n  received: "
-        ),
-        "{text}"
+    let request = client.recv().await;
+    assert_eq!(get(&request, 35), Some("2"));
+    assert_eq!(get(&request, 34), Some("2"));
+    assert_eq!(get(&request, 7), Some("8"));
+    assert_eq!(get(&request, 16), Some("0"));
+    client.send("D", 8, &[RESENT, ORDER].concat()).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(
+        traffic(&report),
+        [
+            (Direction::Out, "Logon"),
+            (Direction::Out, "ResendRequest"),
+            (Direction::In, "Heartbeat"),
+        ]
     );
+    drop(client);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -845,7 +858,7 @@ actions:
 #[tokio::test(flavor = "multi_thread")]
 async fn a_header_check_failure_during_a_pause_fails_the_pause() {
     let yaml = r#"
-name: gap_in_pause
+name: too_low_in_pause
 protocol: fix44
 actions:
   - recv: Logon
@@ -854,7 +867,13 @@ actions:
 "#;
     let (run, address) = start(yaml).await;
     let mut client = Client::log_on(address, "30").await;
-    client.send("D", 5, ORDER).await;
+    client.send("D", 1, ORDER).await;
+    let logout = client.recv().await;
+    assert_eq!(get(&logout, 35), Some("5"));
+    assert_eq!(
+        get(&logout, 58),
+        Some("MsgSeqNum too low, expecting 2 but received 1")
+    );
 
     let report = run.finished().await;
     assert_eq!(
@@ -867,7 +886,10 @@ actions:
     );
     let (kind, text) = failure(&report);
     assert_eq!(kind, DetailKind::Session);
-    assert!(text.starts_with("MsgSeqNum 5, expected 2"), "{text}");
+    assert!(
+        text.starts_with("MsgSeqNum 1 is too low, expected 2\n  received: "),
+        "{text}"
+    );
     drop(client);
 }
 
@@ -889,5 +911,252 @@ actions:
     let report = run.finished().await;
     assert!(report.passed(), "{report}");
     assert_eq!(traffic(&report), [(Direction::Out, "Logon")]);
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_fill_lets_the_queued_message_through() {
+    let (run, address) = start(LOGON_THEN_ORDER).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 4, ORDER).await;
+    let request = client.recv().await;
+    assert_eq!(get(&request, 7), Some("2"));
+    client
+        .send("4", 2, &[(43, "Y"), (123, "Y"), (36, "4")])
+        .await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(
+        traffic(&report),
+        [
+            (Direction::Out, "Logon"),
+            (Direction::Out, "ResendRequest"),
+            (Direction::In, "SequenceReset"),
+        ]
+    );
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_moves_the_incoming_sequence() {
+    let (run, address) = start(LOGON_THEN_ORDER).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("4", 99, &[(36, "10")]).await;
+    client.send("D", 10, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_possible_duplicate_below_the_sequence_is_dropped() {
+    let (run, address) = start(LOGON_THEN_ORDER).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("0", 1, RESENT).await;
+    client.send("D", 2, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(
+        traffic(&report),
+        [(Direction::Out, "Logon"), (Direction::In, "Heartbeat")]
+    );
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resend_request_gets_application_messages_again() {
+    let (run, address) = start(NEW_ORDER).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    let report = client.recv().await;
+    assert_eq!(get(&report, 34), Some("2"));
+    let first_time = get(&report, 52).unwrap().to_owned();
+
+    client.send("2", 3, &[(7, "1"), (16, "0")]).await;
+    let gap_fill = client.recv().await;
+    assert_eq!(get(&gap_fill, 35), Some("4"));
+    assert_eq!(get(&gap_fill, 34), Some("1"));
+    assert_eq!(get(&gap_fill, 43), Some("Y"));
+    assert_eq!(get(&gap_fill, 123), Some("Y"));
+    assert_eq!(get(&gap_fill, 36), Some("2"));
+    let resent = client.recv().await;
+    assert_eq!(get(&resent, 35), Some("8"));
+    assert_eq!(get(&resent, 34), Some("2"));
+    assert_eq!(get(&resent, 43), Some("Y"));
+    assert_eq!(get(&resent, 122), Some(first_time.as_str()));
+    assert_eq!(get(&resent, 11), Some("ORD-1"));
+    let tags: Vec<u32> = resent.iter().map(|(tag, _)| *tag).collect();
+    assert_eq!(&tags[..9], [8, 9, 35, 49, 56, 34, 52, 43, 122]);
+
+    client.send("5", 4, &[]).await;
+    client.recv().await;
+    client.close().await;
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sparring_can_start_its_sequence_higher() {
+    let yaml = LOGON_THEN_ORDER.replace(
+        "protocol: fix44\n",
+        "protocol: fix44\nsession: { next_out_seq_num: 20 }\n",
+    );
+    let (run, address) = start(&yaml).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 1, &[(108, "30")]).await;
+    let logon = client.recv().await;
+    assert_eq!(get(&logon, 34), Some("20"));
+
+    client.send("2", 2, &[(7, "1"), (16, "0")]).await;
+    let gap_fill = client.recv().await;
+    assert_eq!(get(&gap_fill, 35), Some("4"));
+    assert_eq!(get(&gap_fill, 34), Some("1"));
+    assert_eq!(get(&gap_fill, 36), Some("21"));
+    client.send("D", 3, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_above_the_expected_sequence_gets_a_resend_request() {
+    let yaml = LOGON_THEN_ORDER.replace(
+        "protocol: fix44\n",
+        "protocol: fix44\nsession: { next_in_seq_num: 5 }\n",
+    );
+    let (run, address) = start(&yaml).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 10, &[(108, "30")]).await;
+    let logon = client.recv().await;
+    assert_eq!(get(&logon, 35), Some("A"));
+    let request = client.recv().await;
+    assert_eq!(get(&request, 35), Some("2"));
+    assert_eq!(get(&request, 7), Some("5"));
+    client
+        .send("4", 5, &[(43, "Y"), (123, "Y"), (36, "10")])
+        .await;
+    client.send("D", 11, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_msg_seq_num_moves_the_sequence_on() {
+    let yaml = r#"
+name: skip_ahead
+protocol: fix44
+actions:
+  - recv: Logon
+  - send: { Heartbeat: { MsgSeqNum: 9 } }
+  - send: Heartbeat
+  - send: { Heartbeat: { MsgSeqNum: 1 } }
+  - send: Heartbeat
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    let mut numbers = Vec::new();
+    for _ in 0..4 {
+        numbers.push(get(&client.recv().await, 34).unwrap().to_owned());
+    }
+    assert_eq!(numbers, ["9", "10", "1", "11"]);
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_message_must_be_a_logon_with_a_set_incoming_sequence() {
+    let yaml = LOGON_THEN_ORDER.replace(
+        "protocol: fix44\n",
+        "protocol: fix44\nsession: { next_in_seq_num: 5 }\n",
+    );
+    let (run, address) = start(&yaml).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("D", 5, ORDER).await;
+
+    let (kind, text) = failure(&run.finished().await);
+    assert_eq!(kind, DetailKind::Session);
+    assert!(
+        text.starts_with("expected Logon first, got NewOrderSingle (D)"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_on_logon_starts_both_sequences_at_one() {
+    let yaml = LOGON_THEN_ORDER.replace(
+        "protocol: fix44\n",
+        "protocol: fix44\nsession: { next_out_seq_num: 20, next_in_seq_num: 5 }\n",
+    );
+    let (run, address) = start(&yaml).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 1, &[(108, "30"), (141, "Y")]).await;
+    let logon = client.recv().await;
+    assert_eq!(get(&logon, 34), Some("1"));
+    assert_eq!(get(&logon, 141), Some("Y"));
+    client.send("D", 2, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_fill_that_goes_back_fails() {
+    let (run, address) = start(LOGON_THEN_ORDER).await;
+    let mut client = Client::log_on(address, "30").await;
+    client
+        .send("4", 2, &[(43, "Y"), (123, "Y"), (36, "2")])
+        .await;
+
+    let (kind, text) = failure(&run.finished().await);
+    assert_eq!(kind, DetailKind::Session);
+    assert!(
+        text.starts_with("SequenceReset NewSeqNo 2 must be more than MsgSeqNum 2"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_new_gap_gets_one_resend_request() {
+    let yaml = r#"
+name: two_gaps
+protocol: fix44
+actions:
+  - recv: Logon
+  - recv: NewOrderSingle
+  - recv: NewOrderSingle
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("0", 3, &[]).await;
+    client.send("0", 4, &[]).await;
+    let request = client.recv().await;
+    assert_eq!(get(&request, 7), Some("2"));
+    client.send("D", 2, &[RESENT, ORDER].concat()).await;
+
+    client.send("0", 7, &[]).await;
+    let request = client.recv().await;
+    assert_eq!(get(&request, 35), Some("2"));
+    assert_eq!(get(&request, 7), Some("5"));
+    client
+        .send("4", 5, &[(43, "Y"), (123, "Y"), (36, "6")])
+        .await;
+    client.send("D", 6, &[RESENT, ORDER].concat()).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    let requests = traffic(&report)
+        .iter()
+        .filter(|m| **m == (Direction::Out, "ResendRequest"))
+        .count();
+    assert_eq!(requests, 2, "{report}");
     drop(client);
 }

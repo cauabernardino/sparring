@@ -69,13 +69,17 @@ pub(crate) struct FixSetup {
     pub session: Option<SessionConfig>,
 }
 
-/// CompIDs sparring uses and checks (unset ones mirror the client's), and
-/// whether the session's timers run.
+/// CompIDs sparring uses and checks (unset ones mirror the client's),
+/// whether the session's timers run, and where the sequence numbers start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SessionConfig {
     pub sender_comp_id: Option<String>,
     pub target_comp_id: Option<String>,
     pub heartbeat: Heartbeat,
+    /// MsgSeqNum of sparring's first message; 1 when unset.
+    pub next_out_seq_num: Option<u64>,
+    /// MsgSeqNum expected on the client's Logon; unset, the Logon sets it.
+    pub next_in_seq_num: Option<u64>,
 }
 
 /// `session.heartbeat`: whether the session sends heartbeats and watches for
