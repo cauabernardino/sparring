@@ -9,7 +9,7 @@ The conversation that sparring has with each client that connects to it: the mes
 _Avoid_: Mapping, test, script
 
 **Action**:
-One step that sparring does in a scenario: send a message, expect a message, pause, close the connection, or expect the client to close it.
+One step that sparring does in a scenario: send a message, expect a message, pause, close the connection, expect the client to close it, or expect the client to connect again.
 _Avoid_: Step, instruction, command
 
 **Message**:
@@ -39,6 +39,14 @@ _Avoid_: Array, list, block
 **Sequence gap**:
 A jump in the FIX sequence numbers (`MsgSeqNum`) of one side, for example from 4 to 7. The other side asks for the missing messages with a ResendRequest. They come again with `PossDupFlag=Y`, or a gap fill (a SequenceReset with `GapFillFlag=Y`) skips them. The session holds the messages after the gap until their turn comes.
 _Avoid_: Hole, missing range
+
+**Reconnect**:
+A new connection from the same client after the old connection ended, in the same conversation. The session continues on it: the sequence numbers and the sent messages stay, so the client can ask for what it missed.
+_Avoid_: Retry, new session
+
+**Dropped message**:
+A message that sparring loses on purpose (`drop: true`). It uses up a sequence number and stays available for a resend, but sparring does not write it. So the client sees a sequence gap.
+_Avoid_: Skipped message (a skipped action is a different thing), lost message
 
 **Matcher**:
 A rule, other than equality, for a field in an expected message: a regular expression, a set of permitted values, present or absent.

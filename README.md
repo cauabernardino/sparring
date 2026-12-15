@@ -41,7 +41,7 @@ actions:
   - expect_close                        # the client must hang up
 ```
 
-Actions describe what sparring does: `send`, `recv`, `pause`, `close`, `expect_close`. When the client does something different, the report tells you exactly what:
+Actions describe what sparring does: `send`, `recv`, `pause`, `close`, `expect_close`, `expect_reconnect`. When the client does something different, the report tells you exactly what:
 
 ```text
 NewOrderSingle (D) did not match:

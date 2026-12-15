@@ -251,6 +251,54 @@ session:
 
 [`examples/fix44_sequence_gaps/scenario.yaml`](../examples/fix44_sequence_gaps/scenario.yaml) shows all of these steps. Its client loses messages on purpose, and the session recovers from each gap.
 
+### Disconnects and lost messages
+
+A real venue can drop the connection or lose a message. The client must then connect again, log on, and ask for what it missed. To test this, use `expect_reconnect` and `drop`:
+
+```yaml
+connections: 1
+actions:
+  - recv: NewOrderSingle
+    as: order
+  - send: ack
+    drop: true             # sparring uses up MsgSeqNum 2, but does not write the ack
+  - close                  # sparring drops the connection, with no Logout
+  - expect_reconnect       # the client connects again; the same session continues
+  - recv: Logout
+  - expect_close
+```
+
+The client logs on again. The Logon reply has `MsgSeqNum` 3, so the client sees a gap and sends a ResendRequest. The session sends the ack again with `PossDupFlag=Y` ([Sequence gaps](#sequence-gaps)).
+
+**`expect_reconnect`** expects the client to connect again, before its `timeout` (default `10s`):
+
+- It must come right after `close` (sparring drops the client) or `expect_close` (the client drops by itself).
+- It needs `connections: 1`.
+- The conversation waits for the new connection from the start of that `close` or `expect_close`. So a client can connect again immediately. This connection is not an extra connection.
+- The report shows one connection. A pass has a note with the new address: `client reconnected from 127.0.0.1:52341`. A timeout fails: `client did not reconnect within 10s`.
+
+The session continues on the new connection:
+
+| Stays | Starts again |
+|---|---|
+| The next `MsgSeqNum` in both directions | Held messages and an open ResendRequest |
+| The messages that sparring sent, for a resend | The timers. They start with the next Logon reply |
+| The CompIDs and the captures | The first message must be a Logon again |
+
+The Logon gets the usual checks. A `MsgSeqNum` that is too high gets the Logon reply and then a ResendRequest. A number that is too low fails. `ResetSeqNumFlag=Y` starts both directions at 1. `next_out_seq_num` and `next_in_seq_num` apply only to the first connection. With `session: none`, `expect_reconnect` only waits for the new connection.
+
+**`drop: true`** on a `send` loses the message on purpose:
+
+- The message uses up its `MsgSeqNum`, and the session keeps it for a resend. But sparring does not write it.
+- A ResendRequest gets a dropped application message in full. A dropped session message, such as a `Heartbeat`, becomes a gap fill.
+- A dropped message does not count for the heartbeat timers, because nothing went on the wire.
+- The report shows a note: `dropped MsgSeqNum 2; sparring did not write it`.
+- `drop` needs the session, and a FIX message. A raw string has no sequence number.
+
+**A wrong sequence number** needs no option. Change the `MsgSeqNum` in a `send` ([Change the header](#change-the-header)): a number below the expected one tests how the client handles "too low", and a number above it makes a gap.
+
+[`examples/fix44_reconnect/scenario.yaml`](../examples/fix44_reconnect/scenario.yaml) shows the full flow. Its client has a `--wrong` flag: then it does not connect again, and the run fails.
+
 ### Heartbeats and silent clients
 
 After sparring sends its Logon, the session watches the time, as a real venue does. It uses the `HeartBtInt` from the Logon of the client, in whole seconds:
@@ -326,9 +374,9 @@ session:
 
 If you do not set the CompIDs, sparring takes them from the first message of the client. The TargetCompID of the client becomes the SenderCompID of sparring, and the opposite. After that, the session checks them on each message.
 
-### Each connection is a new session
+### Each client gets a new session
 
-Outgoing sequence numbers start at 1 on each connection, or at `next_out_seq_num`. sparring keeps no session data between connections or between runs.
+Outgoing sequence numbers start at 1 for each client, or at `next_out_seq_num`. sparring keeps no session data between clients or between runs. Only a reconnect continues the session ([Disconnects and lost messages](#disconnects-and-lost-messages)).
 
 ### Change the header
 
@@ -396,3 +444,5 @@ sparring does not support these items yet:
 - A template that copies a full repeating group. Copy the fields one by one (`{{order.NoPartyIDs[0].PartyID}}`).
 - `NextExpectedMsgSeqNum (789)` on Logon.
 - Reject messages. Where a real venue sends a Reject, the session fails the connection.
+- Delays: session answers that come late, or a venue that stops sending. Use `pause` between actions.
+- `expect_reconnect` with `connections` of more than 1.

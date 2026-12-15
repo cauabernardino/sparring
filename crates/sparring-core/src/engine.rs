@@ -4,6 +4,7 @@ mod fix;
 
 use std::{
     io::{self, Read},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -13,6 +14,7 @@ use socket2::SockRef;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::{mpsc, oneshot},
     time::{self, Instant},
 };
 use tracing::{debug, info, trace};
@@ -59,6 +61,13 @@ impl Outcome {
     }
 }
 
+/// The socket of a reconnect, and the address of the client.
+pub(crate) type NewConnection = (TcpStream, SocketAddr);
+
+/// A conversation sends one of these to the accept loop when it waits for
+/// its client to connect again. The accept loop sends the next socket on it.
+pub(crate) type ReconnectRequest = oneshot::Sender<NewConnection>;
+
 /// How a connection's actions ended.
 enum Ending {
     /// Every action passed.
@@ -78,6 +87,7 @@ pub(crate) async fn play(
     stream: TcpStream,
     run_started: Instant,
     end: RunEnd,
+    reconnect_requests: mpsc::UnboundedSender<ReconnectRequest>,
 ) -> ConnectionResult {
     let peer = stream.peer_addr().ok();
     let mut connection = Connection {
@@ -86,6 +96,8 @@ pub(crate) async fn play(
         label,
         run_started,
         end,
+        reconnect_requests,
+        pending_reconnect: None,
     };
     // Kept outside the action futures: a run that ends mid-action drops the
     // future, and the session traffic must survive it for the report.
@@ -188,6 +200,7 @@ fn result(
         Action::Pause(_) => (ActionKind::Pause, None),
         Action::Close => (ActionKind::Close, None),
         Action::ExpectClose { .. } => (ActionKind::ExpectClose, None),
+        Action::ExpectReconnect { .. } => (ActionKind::ExpectReconnect, None),
     };
     ActionResult {
         index: index + 1,
@@ -208,6 +221,10 @@ struct Connection {
     label: String,
     run_started: Instant,
     end: RunEnd,
+    /// Tells the accept loop that the next socket is for this conversation.
+    reconnect_requests: mpsc::UnboundedSender<ReconnectRequest>,
+    /// Gets the socket of a reconnect after the accept loop sends it.
+    pending_reconnect: Option<oneshot::Receiver<NewConnection>>,
 }
 
 impl Connection {
@@ -241,8 +258,8 @@ impl Connection {
                 return (results, Ending::Stopped);
             }
         }
-        // Nothing may follow `expect_close` (the parser rejects it), so the
-        // last action tells whether the client closed.
+        // Only `expect_reconnect` may follow `expect_close` (the parser
+        // checks it), so the last action tells whether the client closed.
         let ending = match actions.last() {
             Some(Action::ExpectClose { .. }) => Ending::ClientClosed,
             _ => Ending::Completed,
@@ -260,11 +277,16 @@ impl Connection {
         let Some(action) = upcoming.first() else {
             return Outcome::passed();
         };
+        // The client can connect again as soon as the old connection ends,
+        // so the accept loop must know before then.
+        if matches!(upcoming.get(1), Some(Action::ExpectReconnect { .. })) {
+            self.pending_reconnect = Some(self.wait_for_reconnect());
+        }
         match action {
-            Action::Send { body, .. } => match (body, fix) {
+            Action::Send { body, drop, .. } => match (body, fix) {
                 (SendBody::Raw(bytes), Some(fix)) => self.send_raw_fix(fix, bytes).await,
                 (SendBody::Raw(bytes), None) => self.send(bytes).await,
-                (SendBody::Fix(outgoing), Some(fix)) => self.send_fix(fix, outgoing).await,
+                (SendBody::Fix(outgoing), Some(fix)) => self.send_fix(fix, outgoing, *drop).await,
                 (SendBody::Fix(_), None) => needs_fix(action),
             },
             Action::Recv {
@@ -287,12 +309,14 @@ impl Connection {
                     Outcome::passed()
                 }
             },
-            // Closing happens once the actions are over, after the leftover check.
+            // Closing happens once the actions are over, after the leftover
+            // check, or when `expect_reconnect` starts.
             Action::Close => Outcome::passed(),
             Action::ExpectClose { timeout } => match fix {
                 Some(fix) => self.expect_close_fix(fix, upcoming, *timeout).await,
                 None => self.expect_close(*timeout).await,
             },
+            Action::ExpectReconnect { timeout } => self.expect_reconnect(fix, *timeout).await,
         }
     }
 
@@ -415,6 +439,51 @@ impl Connection {
                 hex(&self.buffer)
             ),
         )
+    }
+
+    /// Asks the accept loop for the next socket.
+    fn wait_for_reconnect(&self) -> oneshot::Receiver<NewConnection> {
+        let (request, waiting) = oneshot::channel();
+        // A closed loop drops the request, and the wait sees that.
+        let _ = self.reconnect_requests.send(request);
+        waiting
+    }
+
+    /// Ends the old connection and continues the conversation on the next
+    /// one. Unread data of the old connection goes with it.
+    async fn expect_reconnect(
+        &mut self,
+        fix: Option<&mut fix::FixConnection>,
+        timeout: Duration,
+    ) -> Outcome {
+        self.close().await;
+        let waiting = match self.pending_reconnect.take() {
+            Some(waiting) => waiting,
+            None => self.wait_for_reconnect(),
+        };
+        match time::timeout(timeout, waiting).await {
+            Ok(Ok((stream, peer))) => {
+                info!("{} reconnected from {peer}", self.label);
+                self.stream = stream;
+                if let Some(fix) = fix {
+                    fix.reconnected();
+                }
+                Outcome::with(
+                    Status::Passed,
+                    DetailKind::Note,
+                    format!("client reconnected from {peer}"),
+                )
+            }
+            Ok(Err(_)) => Outcome::with(Status::Skipped, DetailKind::RunStopped, "run stopped"),
+            Err(_) => Outcome::with(
+                Status::Failed,
+                DetailKind::Timeout,
+                format!(
+                    "client did not reconnect within {}",
+                    format_duration(timeout)
+                ),
+            ),
+        }
     }
 
     /// Bytes the client sent that no action consumed, counting only what has

@@ -820,3 +820,109 @@ actions:
         ]
     );
 }
+
+#[test]
+fn expect_reconnect_follows_a_close() {
+    let scenario = load(
+        "protocol: fix44\nactions:\n  - close\n  - expect_reconnect\n  - expect_close\n  - expect_reconnect:\n    timeout: 3s\n",
+    );
+    let shown: Vec<String> = scenario.actions.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        shown,
+        [
+            "close",
+            "expect_reconnect",
+            "expect_close",
+            "expect_reconnect"
+        ]
+    );
+    assert!(matches!(
+        scenario.actions[1],
+        Action::ExpectReconnect { timeout } if timeout == DEFAULT_TIMEOUT
+    ));
+    assert!(matches!(
+        scenario.actions[3],
+        Action::ExpectReconnect { timeout } if timeout == Duration::from_secs(3)
+    ));
+}
+
+#[test]
+fn expect_reconnect_needs_a_close_one_connection_and_fix() {
+    assert_eq!(
+        errors("protocol: fix44\nactions:\n  - recv: Logon\n  - expect_reconnect\n"),
+        ["4:5: 'expect_reconnect' must follow 'close' or 'expect_close'"]
+    );
+    assert_eq!(
+        errors(
+            "protocol: fix44\nactions:\n  - close\n  - expect_reconnect\n  - expect_reconnect\n"
+        ),
+        ["5:5: 'expect_reconnect' must follow 'close' or 'expect_close'"]
+    );
+    assert_eq!(
+        errors(
+            "protocol: fix44\nactions:\n  - close\n  - expect_reconnect\n  - close\n  - recv: Logon\n"
+        ),
+        ["6:5: 'recv' after 'close' can never run"]
+    );
+    assert_eq!(
+        errors("protocol: fix44\nconnections: 2\nactions:\n  - close\n  - expect_reconnect\n"),
+        ["5:5: 'expect_reconnect' needs 'connections: 1'"]
+    );
+    assert_eq!(
+        errors("protocol: raw\nactions:\n  - expect_close\n  - expect_reconnect\n"),
+        ["4:5: raw scenarios do not support 'expect_reconnect' yet"]
+    );
+}
+
+#[test]
+fn a_send_can_be_dropped() {
+    let scenario = load(
+        "protocol: fix44\nactions:\n  - send: Heartbeat\n    drop: true\n  - send: Heartbeat\n    drop: false\n  - send: Heartbeat\n",
+    );
+    let drops: Vec<bool> = scenario
+        .actions
+        .iter()
+        .map(|action| matches!(action, Action::Send { drop: true, .. }))
+        .collect();
+    assert_eq!(drops, [true, false, false]);
+}
+
+#[test]
+fn drop_needs_a_fix_message_and_the_session() {
+    let errors = errors(
+        r#"
+protocol: fix44
+messages:
+  broken: "8=FIX.4.4"
+actions:
+  - send: Heartbeat
+    drop: yes please
+  - recv: Heartbeat
+    drop: true
+  - send: broken
+    drop: true
+"#,
+    );
+    assert_eq!(
+        errors,
+        [
+            "7:11: 'drop' must be true or false",
+            "9:5: 'recv' has no 'drop'",
+            "11:11: 'drop' needs a FIX message; a raw string has no sequence number",
+        ]
+    );
+    assert_eq!(
+        self::errors(
+            "protocol: fix44\nsession: none\nactions:\n  - send: Heartbeat\n    drop: true\n"
+        ),
+        [
+            "5:11: 'drop' needs the FIX session; with 'session: none' nothing counts sequence numbers"
+        ]
+    );
+    assert_eq!(
+        self::errors("protocol: raw\nmessages: {a: x}\nactions:\n  - send: a\n    drop: true\n"),
+        ["5:11: 'drop' applies to FIX protocols only"]
+    );
+    // The default is correct anywhere.
+    load("protocol: raw\nmessages: {a: x}\nactions:\n  - send: a\n    drop: false\n");
+}

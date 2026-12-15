@@ -68,7 +68,7 @@ Report
 | Detail kind | When |
 |---|---|
 | `mismatch` | A `recv` got a different message. For raw messages, the detail shows a hex dump. For FIX, it shows each field that does not match |
-| `timeout` | The timeout of the action ended. A `recv` got no full message, or an `expect_close` got no close |
+| `timeout` | The timeout of the action ended. A `recv` got no full message, an `expect_close` got no close, or an `expect_reconnect` got no new connection |
 | `closed` | The client closed or reset the connection while sparring waited |
 | `unexpected_data` | The client sent data, but `expect_close` expected it to close the connection |
 | `garbled` | FIX: the bytes are not a correct frame (BodyLength, CheckSum, …) |
@@ -76,7 +76,7 @@ Report
 | `template` | FIX: a template reads a field that is not in the captured message |
 | `run_timeout`, `run_stopped`, `previous_failure` | The reason why an action failed or was skipped: the run timed out, the run stopped, or an earlier action failed |
 | `io` | An operating system error |
-| `note` | Information on an action that passed. For example, the client reset the connection in place of a close |
+| `note` | Information on an action that passed. For example, the client reset the connection in place of a close, the client connected again, or sparring dropped a message |
 
 ## Session traffic (FIX)
 
@@ -101,7 +101,7 @@ The CLI prints the session traffic with `-v`. It is also in the report data (`co
 |---|---|
 | `<testsuites>` | The run |
 | `<testsuite name="orders">` | One connection. With `connections: N`, the name is `orders (connection 2)` |
-| `<testcase name="#3 recv 'ping'">` | One assertion (`recv`, `expect_close`). Also, each other action that failed |
+| `<testcase name="#3 recv 'ping'">` | One assertion (`recv`, `expect_close`, `expect_reconnect`). Also, each other action that failed |
 | `<failure type="mismatch">`, `<error type="io">`, `<skipped>` | The status, with the detail as text |
 | `<testcase name="connected">` with a failure | A client that did not connect, or an extra client |
 | `<system-out>` | The warnings and session traffic of the connection. Load warnings go in the first suite of the scenario |

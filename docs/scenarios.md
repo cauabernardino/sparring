@@ -54,11 +54,12 @@ Each item in the list is one action. The action is the key, and its options are 
 
 | Action | Value | Options | Checks the client | What sparring does |
 |---|---|---|---|---|
-| `send` | message | | no | Writes the message |
+| `send` | message | `drop` (FIX) | no | Writes the message. With `drop: true`, it uses up the sequence number but does not write the message ([FIX](fix.md#disconnects-and-lost-messages)) |
 | `recv` | message | `timeout` (default `10s`), `as` (FIX) | **yes** | Waits for the message and compares it |
 | `pause` | duration | | no | Waits. It keeps the data that the client sends for the next `recv`. With FIX, the session continues to answer ([FIX](fix.md#who-gets-these-messages)) |
 | `close` | | | no | Closes the connection |
 | `expect_close` | | `timeout` (default `10s`) | **yes** | Expects the client to close the connection and to send nothing more |
+| `expect_reconnect` | | `timeout` (default `10s`) | **yes** | FIX: after `close` or `expect_close`, expects the client to connect again. The session continues ([FIX](fix.md#disconnects-and-lost-messages)) |
 
 ```yaml
 actions:
@@ -71,14 +72,14 @@ actions:
     timeout: 3s
 ```
 
-`recv` and `expect_close` are **assertions**. Each assertion is a test case in the report.
+`recv`, `expect_close` and `expect_reconnect` are **assertions**. Each assertion is a test case in the report.
 
 ### How the actions work
 
 - **`recv`** fails immediately when the received bytes are different from the expected bytes. It does not wait for the remaining bytes. When the message matches, `recv` takes only that message. The next action gets the bytes that come after it.
 - **`recv`** also fails when its timeout ends, or when the client closes the connection first. The timeout starts when the `recv` starts.
 - **`expect_close`** passes when the client closes the connection. A reset also passes, with a note. If the client sends data before it closes, `expect_close` fails. With FIX, the session first takes Logon, Heartbeat, TestRequest and Logout, and answers them ([FIX](fix.md#the-session)).
-- **`close` and `expect_close` end the conversation.** An action after one of them is an error.
+- **`close` and `expect_close` end the conversation**, unless `expect_reconnect` comes next. Any other action after them is an error.
 - **The first failure stops the connection.** sparring skips the remaining actions on that connection. The other connections continue.
 
 ### After the last action

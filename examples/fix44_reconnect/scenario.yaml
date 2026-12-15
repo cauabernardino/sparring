@@ -1,0 +1,56 @@
+# A venue that loses a message and drops the connection. The client must
+# connect again, log on, see the gap and ask for what it missed:
+#
+#   1. The client sends an order. sparring drops the acknowledgement: it uses
+#      up MsgSeqNum 2, but does not write it. Then it closes the connection,
+#      with no Logout.
+#   2. The client connects again and logs on. The same session continues, so
+#      the Logon reply has MsgSeqNum 3. The client expected 2: it sends a
+#      ResendRequest from 2.
+#   3. The session sends the acknowledgement again with PossDupFlag=Y, and a
+#      gap fill for 3 (the Logon reply is a session message).
+#
+# With --wrong, the client does not connect again, and expect_reconnect
+# fails after 3s.
+#
+#   examples/run_example fix44_reconnect
+#   examples/run_example fix44_reconnect --wrong
+#
+# See "Disconnects and lost messages" in docs/fix.md.
+name: fix44_reconnect
+protocol: fix44
+
+messages:
+  ack:
+    ExecutionReport:
+      OrderID: "EX-{{order.ClOrdID}}"
+      ExecID: "EX-{{order.ClOrdID}}-1"
+      ExecType: New
+      OrdStatus: New
+      ClOrdID: "{{order.ClOrdID}}"
+      Symbol: "{{order.Symbol}}"
+      Side: "{{order.Side}}"
+      LeavesQty: "{{order.OrderQty}}"
+      CumQty: 0
+      AvgPx: 0
+
+actions:
+  - recv: { Logon: { HeartBtInt: 30 } }
+  - recv: NewOrderSingle
+    as: order
+
+  # Step 1. The acknowledgement is lost, then the connection.
+  - send: ack
+    drop: true
+  - close
+
+  # Step 2. The session continues on the new connection. It answers the
+  # Logon by itself.
+  - expect_reconnect:
+    timeout: 3s
+
+  # Step 3. This recv checks that the client asks for the lost message.
+  # When it passes, the session sends the acknowledgement again.
+  - recv: { ResendRequest: { BeginSeqNo: 2 } }
+  - recv: Logout
+  - expect_close

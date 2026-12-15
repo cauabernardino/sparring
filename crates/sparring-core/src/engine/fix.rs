@@ -25,7 +25,7 @@ use crate::{
         dictionary::{Dictionary, FixVersion},
         heartbeat::{Due, Heartbeats},
         matcher::mismatch,
-        session::{Received, Reply, Session, outgoing},
+        session::{MSG_SEQ_NUM, Received, Reply, Session, outgoing},
         spec::{Expected, Outgoing, Part, Step, Value, fill},
     },
     report::{DetailKind, Direction, SessionMessage, Status, Warning},
@@ -78,6 +78,19 @@ impl FixConnection {
             run_started,
             session_log: Vec::new(),
         }
+    }
+
+    /// Starts again on the new connection of a reconnect. The session and the
+    /// captures continue; what belongs to the old connection goes.
+    pub(super) fn reconnected(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.reconnected();
+        }
+        self.heartbeats.stop();
+        self.inbox.clear();
+        self.outbox.clear();
+        self.resend_after_logon_reply = None;
+        self.client_gone = None;
     }
 
     pub(super) fn into_session_log(self) -> Vec<SessionMessage> {
@@ -302,10 +315,13 @@ fn session_failure(text: String) -> Outcome {
 }
 
 impl Connection {
+    /// Sends a message. A dropped one uses up its number and stays for a
+    /// resend, but nothing goes on the wire.
     pub(super) async fn send_fix(
         &mut self,
         fix: &mut FixConnection,
         message: &Outgoing,
+        drop: bool,
     ) -> Outcome {
         let mut fields = Vec::with_capacity(message.fields.len());
         if let Err(outcome) = fix.fill_fields(&message.fields, 0, &mut fields) {
@@ -320,6 +336,14 @@ impl Connection {
         );
         if let Some(session) = fix.session.as_mut() {
             session.record(&message);
+        }
+        if drop {
+            let seq = String::from_utf8_lossy(message.get(MSG_SEQ_NUM).unwrap_or_default());
+            return Outcome::with(
+                Status::Passed,
+                DetailKind::Note,
+                format!("dropped MsgSeqNum {seq}; sparring did not write it"),
+            );
         }
         let bytes = fix.encode_sent(&message);
         self.send_raw_fix(fix, &bytes).await
