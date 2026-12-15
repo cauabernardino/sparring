@@ -16,6 +16,7 @@ use std::{
 
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     task::{JoinError, JoinHandle, JoinSet},
     time::{self, Instant},
 };
@@ -382,6 +383,7 @@ async fn serve(
         addr,
         listener,
     } = bound;
+    let (reconnect_requests, waits) = mpsc::unbounded_channel();
     let mut server = Server {
         expected: scenario.connections.get(),
         scenario,
@@ -393,6 +395,9 @@ async fn serve(
         accepted: 0,
         connections: Vec::new(),
         unexpected: Vec::new(),
+        reconnect_requests,
+        waits,
+        waiting: None,
     };
 
     loop {
@@ -433,12 +438,20 @@ struct Server {
     accepted: usize,
     connections: Vec<ConnectionResult>,
     unexpected: Vec<ScenarioFailure>,
+    /// Each conversation gets a sender, to wait for its client to reconnect.
+    reconnect_requests: mpsc::UnboundedSender<engine::ReconnectRequest>,
+    waits: mpsc::UnboundedReceiver<engine::ReconnectRequest>,
+    /// The conversation that waits for its client to connect again.
+    waiting: Option<engine::ReconnectRequest>,
 }
 
 impl Server {
-    /// Plays the scenario on an expected connection; closes and records an
-    /// extra one.
+    /// Gives a reconnect to its conversation. Plays the scenario on an
+    /// expected connection; closes and records an extra one.
     fn admit(&mut self, stream: TcpStream, peer: SocketAddr) {
+        let Err(stream) = self.hand_over(stream, peer) else {
+            return;
+        };
         self.accepted += 1;
         let name = &self.name;
         if self.accepted > self.expected {
@@ -462,7 +475,20 @@ impl Server {
             stream,
             self.started,
             self.end.clone(),
+            self.reconnect_requests.clone(),
         ));
+    }
+
+    /// Gives `stream` to the conversation that waits for a reconnect, if one
+    /// does. Returns it otherwise, also when that conversation has ended.
+    fn hand_over(&mut self, stream: TcpStream, peer: SocketAddr) -> Result<(), TcpStream> {
+        while let Ok(wait) = self.waits.try_recv() {
+            self.waiting = Some(wait);
+        }
+        match self.waiting.take() {
+            Some(waiting) => waiting.send((stream, peer)).map_err(|(stream, _)| stream),
+            None => Err(stream),
+        }
     }
 
     /// Waits a moment after a failed accept, but never past the end of the

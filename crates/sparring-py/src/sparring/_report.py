@@ -20,7 +20,7 @@ class ActionResult:
     label: str
     """`#3 recv 'ping'`, as in the summary and JUnit."""
     kind: str
-    """`send`, `recv`, `pause`, `close` or `expect_close`."""
+    """`send`, `recv`, `pause`, `close`, `expect_close` or `expect_reconnect`."""
     message: str | None
     status: Status
     started: float
@@ -30,7 +30,7 @@ class ActionResult:
     """e.g. `mismatch`, `timeout`, `closed`, `unexpected_data`, `garbled`, `session`."""
     detail: str | None
     is_assertion: bool
-    """`recv` and `expect_close` check the client; the rest are steps."""
+    """`recv`, `expect_close` and `expect_reconnect` check the client; the rest are steps."""
 
 
 @dataclass(frozen=True)

@@ -26,7 +26,7 @@ use crate::fix::{
 };
 use crate::report::{ActionKind, Warning};
 
-/// Default for `recv` and `expect_close` timeouts.
+/// Default for the timeouts of `recv`, `expect_close` and `expect_reconnect`.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors listed per file before the rest are summarised.
@@ -41,8 +41,15 @@ const TOP_KEYS: &[&str] = &[
     "dictionary",
     "session",
 ];
-const ACTION_KINDS: &[&str] = &["send", "recv", "pause", "close", "expect_close"];
-const ACTION_OPTIONS: &[&str] = &["timeout", "as"];
+const ACTION_KINDS: &[&str] = &[
+    "send",
+    "recv",
+    "pause",
+    "close",
+    "expect_close",
+    "expect_reconnect",
+];
+const ACTION_OPTIONS: &[&str] = &["timeout", "as", "drop"];
 const PROTOCOLS: &[&str] = &["raw", "fix42", "fix44", "fix50sp2"];
 
 /// A loaded and validated scenario.
@@ -97,6 +104,8 @@ pub(crate) enum Action {
         /// The message's name, or its type when written inline.
         name: String,
         body: SendBody,
+        /// `drop: true`: the session uses up the number but writes nothing.
+        drop: bool,
     },
     Recv {
         name: String,
@@ -108,6 +117,10 @@ pub(crate) enum Action {
     Pause(Duration),
     Close,
     ExpectClose {
+        timeout: Duration,
+    },
+    /// Waits for the client to connect again after `close` or `expect_close`.
+    ExpectReconnect {
         timeout: Duration,
     },
 }
@@ -331,9 +344,11 @@ struct ActionOption<'m, 'y> {
     value: &'m MarkedYaml<'y>,
 }
 
-struct ActionOptions {
+struct ActionOptions<'m, 'y> {
     timeout: Duration,
     capture: Option<String>,
+    /// The value of `drop: true`, where the protocol allows it.
+    drop: Option<&'m MarkedYaml<'y>>,
 }
 
 /// A message as the scenario writes it, before an action decides whether it
@@ -412,7 +427,9 @@ impl<'y> Parser<'_> {
             .map(|node| self.messages(node))
             .unwrap_or_default();
         match actions_node {
-            Some(node) => scenario.actions = self.actions(node, &mut messages),
+            Some(node) => {
+                scenario.actions = self.actions(node, &mut messages, scenario.connections);
+            }
             None => self.error(root, "missing 'actions'"),
         }
 
@@ -586,6 +603,7 @@ impl<'y> Parser<'_> {
         &mut self,
         node: &'y MarkedYaml<'y>,
         messages: &mut HashMap<String, Declared<'y>>,
+        connections: NonZeroUsize,
     ) -> Vec<Action> {
         let YamlData::Sequence(items) = &node.data else {
             self.error(node, "'actions' must be a list, e.g. '- recv: hello'");
@@ -599,12 +617,17 @@ impl<'y> Parser<'_> {
         let mut ended_by: Option<&str> = None;
         let mut captures = HashSet::new();
         for item in items {
-            if let Some(ender) = ended_by {
-                let kind = action_kind(item).unwrap_or("an action");
+            let kind = action_kind(item);
+            let reconnects = kind.and_then(kind_named) == Some(ActionKind::ExpectReconnect);
+            if let Some(ender) = ended_by.filter(|_| !reconnects) {
+                let kind = kind.unwrap_or("an action");
                 self.error(item, format!("'{kind}' after '{ender}' can never run"));
                 break;
             }
             if let Some(action) = self.action(item, messages, &captures) {
+                if let Action::ExpectReconnect { .. } = action {
+                    self.reconnect_allowed(item, ended_by.is_some(), connections);
+                }
                 ended_by = match &action {
                     Action::Close => Some("close"),
                     Action::ExpectClose { .. } => Some("expect_close"),
@@ -623,6 +646,23 @@ impl<'y> Parser<'_> {
         actions
     }
 
+    /// Reports where `expect_reconnect` cannot be: anywhere but right after
+    /// the end of a conversation, and in scenarios that it does not support.
+    fn reconnect_allowed(&mut self, item: &MarkedYaml, after_end: bool, connections: NonZeroUsize) {
+        if !after_end {
+            self.error(
+                item,
+                "'expect_reconnect' must follow 'close' or 'expect_close'",
+            );
+        }
+        if connections.get() > 1 {
+            self.error(item, "'expect_reconnect' needs 'connections: 1'");
+        }
+        if matches!(self.protocol, Some(Protocol::Raw)) {
+            self.error(item, "raw scenarios do not support 'expect_reconnect' yet");
+        }
+    }
+
     fn action(
         &mut self,
         item: &'y MarkedYaml<'y>,
@@ -638,13 +678,27 @@ impl<'y> Parser<'_> {
             }
         };
         let (kind, value, options) = self.action_parts(item, map)?;
-        let ActionOptions { timeout, capture } = self.action_options(kind, options);
+        let ActionOptions {
+            timeout,
+            capture,
+            drop,
+        } = self.action_options(kind, options);
 
         match kind {
             ActionKind::Send => {
                 let (name, written) = self.message_ref(value, kind, messages)?;
                 let body = self.for_send(written, captures)?;
-                Some(Action::Send { name, body })
+                if let (Some(node), SendBody::Raw(_)) = (drop, &body) {
+                    self.error(
+                        node,
+                        "'drop' needs a FIX message; a raw string has no sequence number",
+                    );
+                }
+                Some(Action::Send {
+                    name,
+                    body,
+                    drop: drop.is_some(),
+                })
             }
             ActionKind::Recv => {
                 let (name, written) = self.message_ref(value, kind, messages)?;
@@ -665,18 +719,23 @@ impl<'y> Parser<'_> {
                 }
                 Some(Action::Pause(duration))
             }
-            ActionKind::Close | ActionKind::ExpectClose => {
-                if !matches!(value.data, YamlData::Value(Scalar::Null)) {
-                    self.error(value, format!("'{}' takes no value", kind.as_str()));
-                    return None;
-                }
-                Some(if kind == ActionKind::Close {
-                    Action::Close
-                } else {
-                    Action::ExpectClose { timeout }
-                })
-            }
+            ActionKind::Close => self.no_value(kind, value).then_some(Action::Close),
+            ActionKind::ExpectClose => self
+                .no_value(kind, value)
+                .then_some(Action::ExpectClose { timeout }),
+            ActionKind::ExpectReconnect => self
+                .no_value(kind, value)
+                .then_some(Action::ExpectReconnect { timeout }),
         }
+    }
+
+    /// Whether an action that takes no value has none. Reports a value.
+    fn no_value(&mut self, kind: ActionKind, value: &MarkedYaml) -> bool {
+        let none = matches!(value.data, YamlData::Value(Scalar::Null));
+        if !none {
+            self.error(value, format!("'{}' takes no value", kind.as_str()));
+        }
+        none
     }
 
     /// An action written as a bare word: `- close`.
@@ -685,6 +744,11 @@ impl<'y> Parser<'_> {
             "close" => return Some(Action::Close),
             "expect_close" => {
                 return Some(Action::ExpectClose {
+                    timeout: DEFAULT_TIMEOUT,
+                });
+            }
+            "expect_reconnect" => {
+                return Some(Action::ExpectReconnect {
                     timeout: DEFAULT_TIMEOUT,
                 });
             }
@@ -744,17 +808,21 @@ impl<'y> Parser<'_> {
         None
     }
 
-    /// `timeout` and `as`, where the action `kind` takes them.
-    fn action_options(
+    /// `timeout`, `as` and `drop`, where the action `kind` takes them.
+    fn action_options<'m>(
         &mut self,
         kind: ActionKind,
-        options: Vec<ActionOption<'_, '_>>,
-    ) -> ActionOptions {
-        let takes_timeout = matches!(kind, ActionKind::Recv | ActionKind::ExpectClose);
+        options: Vec<ActionOption<'m, 'y>>,
+    ) -> ActionOptions<'m, 'y> {
+        let takes_timeout = matches!(
+            kind,
+            ActionKind::Recv | ActionKind::ExpectClose | ActionKind::ExpectReconnect
+        );
         let kind_name = kind.as_str();
         let mut read = ActionOptions {
             timeout: DEFAULT_TIMEOUT,
             capture: None,
+            drop: None,
         };
         for ActionOption { name, key, value } in options {
             match name {
@@ -774,10 +842,34 @@ impl<'y> Parser<'_> {
                     );
                 }
                 "as" => read.capture = self.identifier(value, "capture name"),
+                "drop" if kind != ActionKind::Send => {
+                    self.error(key, format!("'{kind_name}' has no 'drop'"));
+                }
+                "drop" => read.drop = self.drop_value(value),
                 other => self.unknown(key, "option", other, ACTION_OPTIONS),
             }
         }
         read
+    }
+
+    /// The value of `drop` when it is `true` and the session counts the numbers.
+    fn drop_value<'m>(&mut self, value: &'m MarkedYaml<'y>) -> Option<&'m MarkedYaml<'y>> {
+        let YamlData::Value(Scalar::Boolean(drop)) = value.data else {
+            self.error(value, "'drop' must be true or false");
+            return None;
+        };
+        if !drop {
+            return None;
+        }
+        match &self.protocol {
+            Some(Protocol::Raw) => self.error(value, "'drop' applies to FIX protocols only"),
+            Some(Protocol::Fix(FixSetup { session: None, .. })) => self.error(
+                value,
+                "'drop' needs the FIX session; with 'session: none' nothing counts sequence numbers",
+            ),
+            _ => return Some(value),
+        }
+        None
     }
 
     /// The message an action names or writes inline, with its name.
@@ -1020,6 +1112,7 @@ fn kind_named(word: &str) -> Option<ActionKind> {
         "pause" => Some(ActionKind::Pause),
         "close" => Some(ActionKind::Close),
         "expect_close" => Some(ActionKind::ExpectClose),
+        "expect_reconnect" => Some(ActionKind::ExpectReconnect),
         _ => None,
     }
 }
@@ -1070,6 +1163,7 @@ impl fmt::Display for Action {
             Action::Pause(duration) => write!(f, "pause {}", format_duration(*duration)),
             Action::Close => f.write_str("close"),
             Action::ExpectClose { .. } => f.write_str("expect_close"),
+            Action::ExpectReconnect { .. } => f.write_str("expect_reconnect"),
         }
     }
 }

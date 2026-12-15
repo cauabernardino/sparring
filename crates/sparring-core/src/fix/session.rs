@@ -41,7 +41,7 @@ const CHECK_SUM: u32 = 10;
 const MSG_TYPE: u32 = 35;
 const SENDER_COMP_ID: u32 = 49;
 const TARGET_COMP_ID: u32 = 56;
-const MSG_SEQ_NUM: u32 = 34;
+pub(crate) const MSG_SEQ_NUM: u32 = 34;
 const POSS_DUP_FLAG: u32 = 43;
 const SENDING_TIME: u32 = 52;
 const TEXT: u32 = 58;
@@ -134,6 +134,15 @@ impl Session {
             resend_open: false,
             sent: BTreeMap::new(),
         }
+    }
+
+    /// Forgets what belongs to the old connection after a reconnect: the
+    /// held messages, an open ResendRequest, and the Logon. The sequence
+    /// numbers, the sent messages and the CompIDs stay.
+    pub(crate) fn reconnected(&mut self) {
+        self.logged_on = false;
+        self.held.clear();
+        self.resend_open = false;
     }
 
     pub(crate) fn is_logout(msg_type: &[u8]) -> bool {

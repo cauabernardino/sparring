@@ -1400,3 +1400,303 @@ actions:
     assert!(run.finished().await.passed());
     drop(client);
 }
+
+const RECONNECT: &str = r#"
+name: reconnect
+protocol: fix44
+messages:
+  ack:
+    ExecutionReport:
+      OrderID: EX-1
+      ExecID: EX-1-1
+      ExecType: New
+      OrdStatus: New
+      ClOrdID: "{{order.ClOrdID}}"
+      Side: "{{order.Side}}"
+actions:
+  - recv: NewOrderSingle
+    as: order
+  - send: ack
+    drop: true
+  - close
+  - expect_reconnect
+  - recv: Logout
+  - expect_close
+"#;
+
+impl Client {
+    /// Waits until sparring closes the connection, and returns what came first.
+    async fn closed_by_sparring(mut self) -> Vec<u8> {
+        let mut rest = std::mem::take(&mut self.buffer);
+        tokio::time::timeout(Duration::from_secs(2), self.stream.read_to_end(&mut rest))
+            .await
+            .expect("sparring closes within 2s")
+            .unwrap();
+        rest
+    }
+}
+
+/// The text of each action's detail, `-` for none.
+fn details(report: &Report) -> Vec<String> {
+    report.scenarios[0].connections[0]
+        .actions
+        .iter()
+        .map(|a| a.detail.as_ref().map_or("-".into(), |d| d.text.clone()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_message_comes_again_after_a_reconnect() {
+    let (run, address) = start(RECONNECT).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    assert_eq!(client.closed_by_sparring().await, b"", "the ack is dropped");
+
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 3, &[(98, "0"), (108, "30")]).await;
+    let logon = client.recv().await;
+    assert_eq!(get(&logon, 35), Some("A"));
+    assert_eq!(get(&logon, 34), Some("3"), "the dropped ack used up 2");
+    client.send("2", 4, &[(7, "2"), (16, "0")]).await;
+    let ack = client.recv().await;
+    assert_eq!(get(&ack, 35), Some("8"));
+    assert_eq!(get(&ack, 34), Some("2"));
+    assert_eq!(get(&ack, 43), Some("Y"));
+    assert_eq!(get(&ack, 11), Some("ORD-1"));
+    let gap_fill = client.recv().await;
+    assert_eq!(
+        get(&gap_fill, 35),
+        Some("4"),
+        "the Logon reply is a gap fill"
+    );
+    assert_eq!(get(&gap_fill, 36), Some("4"));
+    client.send("5", 5, &[]).await;
+    let logout = client.recv().await;
+    assert_eq!(get(&logout, 35), Some("5"));
+    assert_eq!(get(&logout, 34), Some("4"));
+    let peer = client.stream.local_addr().unwrap();
+    client.close().await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.scenarios[0].connections.len(), 1);
+    assert!(report.scenarios[0].failures.is_empty(), "{report}");
+    assert_eq!(
+        statuses(&report),
+        [
+            (ActionKind::Recv, Status::Passed),
+            (ActionKind::Send, Status::Passed),
+            (ActionKind::Close, Status::Passed),
+            (ActionKind::ExpectReconnect, Status::Passed),
+            (ActionKind::Recv, Status::Passed),
+            (ActionKind::ExpectClose, Status::Passed),
+        ]
+    );
+    assert_eq!(
+        details(&report)[1..4],
+        [
+            "dropped MsgSeqNum 2; sparring did not write it".to_owned(),
+            "-".to_owned(),
+            format!("client reconnected from {peer}"),
+        ]
+    );
+}
+
+const CLIENT_RECONNECTS: &str = r#"
+name: client_reconnects
+protocol: fix44
+actions:
+  - recv: NewOrderSingle
+  - expect_close
+  - expect_reconnect:
+    timeout: 1s
+  - recv: NewOrderSingle
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_can_connect_again_before_it_drops_the_old_connection() {
+    let (run, address) = start(CLIENT_RECONNECTS).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Connects before the old connection ends: expect_close waits for a
+    // reconnect from its start, so this socket is not an extra one.
+    let new_client = Client::connect(address, "FIX.4.4").await;
+    client.close().await;
+    let mut client = new_client;
+    client.send("A", 3, &[(98, "0"), (108, "30")]).await;
+    let logon = client.recv().await;
+    assert_eq!(get(&logon, 34), Some("2"));
+    client.send("D", 4, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    assert!(report.scenarios[0].failures.is_empty(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_reconnect_fails() {
+    let (run, address) = start(CLIENT_RECONNECTS).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    client.close().await;
+
+    let report = run.finished().await;
+    assert!(!report.passed());
+    assert_eq!(
+        failure(&report),
+        (
+            DetailKind::Timeout,
+            "client did not reconnect within 1s".to_owned()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_connection_while_the_first_is_open_is_an_extra_one() {
+    let (run, address) = start(CLIENT_RECONNECTS).await;
+    let mut client = Client::log_on(address, "30").await;
+    let extra = Client::connect(address, "FIX.4.4").await;
+    assert_eq!(extra.closed_by_sparring().await, b"");
+    client.send("D", 2, ORDER).await;
+    client.close().await;
+
+    let report = run.finished().await;
+    assert!(!report.passed());
+    assert!(
+        matches!(
+            report.scenarios[0].failures[..],
+            [sparring_core::ScenarioFailure::UnexpectedConnection { number: 2, .. }]
+        ),
+        "{report}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_reconnect_the_logon_comes_first_and_in_sequence() {
+    let (run, address) = start(CLIENT_RECONNECTS).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    client.close().await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("D", 3, ORDER).await;
+    let report = run.finished().await;
+    assert_eq!(
+        failure(&report).1.lines().next(),
+        Some("expected Logon first, got NewOrderSingle (D)")
+    );
+    drop(client);
+
+    let (run, address) = start(CLIENT_RECONNECTS).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    client.close().await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 1, &[(98, "0"), (108, "30")]).await;
+    let logout = client.recv().await;
+    assert_eq!(get(&logout, 35), Some("5"));
+    let report = run.finished().await;
+    assert_eq!(
+        failure(&report).1.lines().next(),
+        Some("MsgSeqNum 1 is too low, expected 3")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_messages_do_not_survive_a_reconnect() {
+    let (run, address) = start(CLIENT_RECONNECTS).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    client.send("D", 4, ORDER).await;
+    let resend = client.recv().await;
+    assert_eq!(get(&resend, 35), Some("2"));
+    assert_eq!(get(&resend, 7), Some("3"));
+    client.close().await;
+
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 5, &[(98, "0"), (108, "30")]).await;
+    assert_eq!(get(&client.recv().await, 35), Some("A"));
+    let resend = client.recv().await;
+    assert_eq!(get(&resend, 35), Some("2"), "a new ResendRequest");
+    assert_eq!(get(&resend, 7), Some("3"));
+    client.send("4", 3, &[(123, "Y"), (36, "6")]).await;
+    client.send("D", 6, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_session_message_becomes_a_gap_fill() {
+    let yaml = r#"
+name: dropped_heartbeat
+protocol: fix44
+actions:
+  - recv: Logon
+  - send: Heartbeat
+    drop: true
+  - send: Heartbeat
+  - recv: ResendRequest
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::log_on(address, "30").await;
+    let heartbeat = client.recv().await;
+    assert_eq!(get(&heartbeat, 34), Some("3"));
+    client.send("2", 2, &[(7, "2"), (16, "2")]).await;
+    let gap_fill = client.recv().await;
+    assert_eq!(get(&gap_fill, 35), Some("4"));
+    assert_eq!(get(&gap_fill, 34), Some("2"));
+    assert_eq!(get(&gap_fill, 36), Some("3"));
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_on_logon_after_a_reconnect_starts_at_one() {
+    let (run, address) = start(CLIENT_RECONNECTS).await;
+    let mut client = Client::log_on(address, "30").await;
+    client.send("D", 2, ORDER).await;
+    client.close().await;
+
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client
+        .send("A", 1, &[(98, "0"), (108, "30"), (141, "Y")])
+        .await;
+    let logon = client.recv().await;
+    assert_eq!(get(&logon, 34), Some("1"));
+    assert_eq!(get(&logon, 141), Some("Y"));
+    client.send("D", 2, ORDER).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_session_expect_reconnect_only_waits_for_the_socket() {
+    let yaml = r#"
+name: scripted_reconnect
+protocol: fix44
+session: none
+actions:
+  - recv: { Logon: { MsgSeqNum: 1 } }
+  - close
+  - expect_reconnect
+  - recv: { Logon: { MsgSeqNum: 7 } }
+"#;
+    let (run, address) = start(yaml).await;
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 1, &[(98, "0"), (108, "30")]).await;
+    assert_eq!(client.closed_by_sparring().await, b"", "no Logon reply");
+
+    let mut client = Client::connect(address, "FIX.4.4").await;
+    client.send("A", 7, &[(98, "0"), (108, "30")]).await;
+
+    let report = run.finished().await;
+    assert!(report.passed(), "{report}");
+    drop(client);
+}

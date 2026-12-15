@@ -93,13 +93,17 @@ pub struct ActionResult {
     pub detail: Option<Detail>,
 }
 
+/// The kind of an action. New kinds can come in any release, so a `match`
+/// on it needs a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActionKind {
     Send,
     Recv,
     Pause,
     Close,
     ExpectClose,
+    ExpectReconnect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +197,10 @@ impl ScenarioResult {
 
 impl ActionKind {
     pub fn is_assertion(self) -> bool {
-        matches!(self, ActionKind::Recv | ActionKind::ExpectClose)
+        matches!(
+            self,
+            ActionKind::Recv | ActionKind::ExpectClose | ActionKind::ExpectReconnect
+        )
     }
 
     pub fn as_str(self) -> &'static str {
@@ -203,6 +210,7 @@ impl ActionKind {
             ActionKind::Pause => "pause",
             ActionKind::Close => "close",
             ActionKind::ExpectClose => "expect_close",
+            ActionKind::ExpectReconnect => "expect_reconnect",
         }
     }
 }
