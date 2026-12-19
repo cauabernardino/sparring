@@ -46,5 +46,5 @@ All FIX examples use [`fix_client.py`](fix_client.py). It is a small FIX client 
 
 ## In tests
 
-- [`pytest/test_orders.py`](pytest/test_orders.py): sparring in pytest, sync and async. It also shows what a failure looks like. Run it with `pytest examples/pytest`.
+- [`pytest/test_orders.py`](pytest/test_orders.py): sparring in pytest with the `sparring_run` fixture. It also shows what a failure looks like, and an async client. Run it with `pytest examples/pytest`.
 - [`new_order.rs`](../crates/sparring-core/examples/new_order.rs): sparring in a Rust program. Run it with `cargo run -p sparring-core --example new_order`.

@@ -108,6 +108,7 @@ Tests and types:
 uv run pytest -q tests        # sync, async, failures, Ctrl-C, cancellation
 uv run ty check               # type-checking (the `_core.pyi` stub must match the binding)
 make py PYTHON=3.15           # from the repo root: the suite on another Python (3.12–3.15 supported)
+make py PYTEST=8.0.0          # the suite on the oldest pytest that the plugin supports
 ```
 
 ## Writing tests
@@ -116,6 +117,7 @@ make py PYTHON=3.15           # from the repo root: the suite on another Python 
 - **Run behaviour**: `crates/sparring-core/tests/run.rs`, one test for each rule, with real TCP clients. Keep pauses and timeouts at a few hundred milliseconds, and keep the run timeout short, so that failures stay fast. Use `#[tokio::test(flavor = "multi_thread")]`.
 - **CLI**: `crates/sparring/tests/cli.rs` spawns the built binary.
 - **Python**: `crates/sparring-py/tests/`, plain pytest. Async tests use `asyncio.run`, with no plugin.
+- **pytest plugin**: `crates/sparring-py/tests/test_pytest_plugin.py`. Each test runs a small test file in an inner pytest session (`pytester`) and checks its result.
 - Tests that depend on time must pass each time. When you change the engine, run the suite in a loop before you push.
 
 ## Coding rules

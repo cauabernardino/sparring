@@ -102,7 +102,7 @@ assert!(report.passed(), "{report}");
 | [`fix44_sequence_gaps`](examples/fix44_sequence_gaps/scenario.yaml) | sequence gaps in both directions: resend requests, gap fills, duplicates |
 | [`fix50sp2_venue`](examples/fix50sp2_venue/scenario.yaml) | FIX 5.0 SP2 with a venue's own dictionary and fields |
 | [`fix44_scripted_session`](examples/fix44_scripted_session/scenario.yaml) | the session scripted by hand: heartbeats, test request, logout |
-| [`pytest/test_orders.py`](examples/pytest/test_orders.py) | sparring inside pytest |
+| [`pytest/test_orders.py`](examples/pytest/test_orders.py) | sparring inside pytest, with the `sparring_run` fixture |
 | [`new_order.rs`](crates/sparring-core/examples/new_order.rs) | sparring inside a Rust program |
 
 ## Documentation

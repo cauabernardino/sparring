@@ -23,6 +23,19 @@ run.report.assert_passed()
 - Errors: `sparring.ScenarioError` (with `.file`, `.line`, `.column`, `.errors`) and `sparring.StartError`. Both are subclasses of `sparring.SparringError`.
 - `run.report` has each scenario, connection and action with its status and detail. It also has the FIX session traffic and `junit()`.
 
+## pytest
+
+The package has a pytest plugin with the `sparring_run` fixture. It starts a run, and the test fails with the report if the run does not pass:
+
+```python
+def test_an_order_is_acknowledged(sparring_run):
+    run = sparring_run("scenarios/orders.yaml", timeout="10s")
+    with Gateway(*run.address("orders")) as gateway:
+        assert gateway.place_order() == "0"
+```
+
+Close the client in the test body: the plugin waits for the run immediately after it. The plugin needs pytest 8.0 or newer.
+
 For more information, read the [documentation](https://github.com/cauabernardino/sparring/tree/main/docs) and the [pytest example](https://github.com/cauabernardino/sparring/blob/main/examples/pytest/test_orders.py).
 
 ## Development

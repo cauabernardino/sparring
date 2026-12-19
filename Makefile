@@ -28,8 +28,8 @@ clippy:
 
 lint: fmt-check clippy ## rustfmt check + clippy, warnings as errors
 
-py: ## Build the Python extension and run its tests (e.g. PYTHON=3.15)
-	cd $(PY) && $(UV) run $(if $(PYTHON),--python $(PYTHON)) pytest -q tests
+py: ## Build the Python extension and run its tests (e.g. PYTHON=3.15 PYTEST=8.0.0)
+	cd $(PY) && $(UV) run $(if $(PYTHON),--python $(PYTHON)) $(if $(PYTEST),--with pytest==$(PYTEST)) pytest -q tests
 
 py-types: ## Type-check the Python package with ty
 	cd $(PY) && $(UV) run ty check

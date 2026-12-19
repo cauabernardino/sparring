@@ -18,10 +18,14 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
+    "Framework :: Pytest",
     "Topic :: Software Development :: Testing",
     "Topic :: System :: Networking",
 ]
 dependencies = []
+
+[project.entry-points.pytest11]
+sparring = "sparring.pytest_plugin"
 
 [project.urls]
 Repository = "https://github.com/cauabernardino/sparring"

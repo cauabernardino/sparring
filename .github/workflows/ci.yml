@@ -56,3 +56,7 @@ jobs:
 
       - name: Build and test the Python package
         run: make py PYTHON=${{ matrix.python }}
+
+      - name: Test the pytest plugin with the oldest supported pytest
+        if: matrix.python == '3.12'
+        run: make py PYTHON=3.12 PYTEST=8.0.0
