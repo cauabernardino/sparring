@@ -76,7 +76,31 @@ run.report.assert_passed()                           # AssertionError that lists
 - **Errors.** `sparring.SparringError` is the base class. `ScenarioError` has `.file`, `.line`, `.column` and `.errors` (all the problems). `StartError` is for problems with names and ports.
 - **Forks.** All runs in a process use one background runtime. The first run creates it. If the process forks after that, the child process cannot use sparring.
 
-[`examples/pytest/test_orders.py`](../examples/pytest/test_orders.py) shows sparring in pytest, sync and async. It also shows how to examine a failure.
+### pytest
+
+The package has a pytest plugin. pytest loads it automatically, and it gives you the `sparring_run` fixture:
+
+```python
+def test_an_order_is_acknowledged(sparring_run):
+    run = sparring_run("scenarios/orders.yaml", timeout="10s")   # the port is open now
+    with Gateway(*run.address("orders")) as gateway:
+        assert gateway.place_order() == "0"
+```
+
+After the test body, the plugin waits for the run to end. If the run did not pass, the test fails, and the failure message is the report.
+
+- **Close the client in the test body.** The plugin waits for the run before the teardown of other fixtures. If a fixture closes the client in its teardown, a scenario that ends with `expect_close` waits until the run timeout and fails.
+- **Set a short `timeout`.** It is the run timeout. A client that does not complete the scenario keeps the test waiting for that time.
+- **Paths.** A relative path that you give to `sparring_run` starts at the folder of the test file, not at the working directory.
+- **Sources.** Give one or more scenario files or `Scenario` objects: they go into one run. For a fixed port, prepare a `Run` and give it as the only argument: `sparring_run(run)`. Paths in `run.scenario(...)` start at the working directory, as always.
+- **Two or more runs.** Call `sparring_run` again in the same test. The plugin ends the runs in the order of their start. A failure message gives each run its number: `sparring run 2 (orders):`.
+- **An exception in the test.** The plugin stops each run. The test fails with its own exception, and the section `Captured sparring call` shows the report.
+- **Examine a failure.** To test that a run fails, use `sparring.Run` directly and read `run.report`.
+- **Type hint.** The fixture is a `sparring.pytest_plugin.RunStarter`.
+
+The plugin needs pytest 8.0 or newer. If `PYTEST_DISABLE_PLUGIN_AUTOLOAD` is set, load the plugin with `-p sparring.pytest_plugin`.
+
+[`examples/pytest/test_orders.py`](../examples/pytest/test_orders.py) shows the fixture, a failure that a test examines, and an async client.
 
 ## Rust
 

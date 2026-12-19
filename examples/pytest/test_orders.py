@@ -1,5 +1,7 @@
-"""sparring inside pytest: each test plays a FIX venue for a client and
-asserts on the report.
+"""sparring inside pytest: each test plays a FIX venue for a client.
+
+The `sparring_run` fixture comes from the pytest plugin of sparring. It starts
+a run, and the test fails with the report if the run does not pass.
 
     pip install sparring pytest
     pytest examples/pytest
@@ -13,6 +15,7 @@ import sys
 from pathlib import Path
 
 import sparring
+from sparring.pytest_plugin import RunStarter
 
 EXAMPLES = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(EXAMPLES))
@@ -35,15 +38,14 @@ def place_order(address: tuple[str, int], quantity: str = "100") -> str:
     return status
 
 
-def test_an_order_is_acknowledged() -> None:
-    run = sparring.Run(timeout="10s")
-    run.scenario(VENUE)
-    with run:  # binds the port; leaving the block waits for the run to end
-        assert place_order(run.address("fix44_new_order")) == "0"
-    run.report.assert_passed()  # AssertionError with every failure when it didn't pass
+def test_an_order_is_acknowledged(sparring_run: RunStarter) -> None:
+    run = sparring_run(VENUE, timeout="10s")  # binds the port
+    assert place_order(run.address("fix44_new_order")) == "0"
+    # After the test body, the plugin waits for the run and fails the test if it did not pass.
 
 
 def test_the_report_says_what_was_wrong() -> None:
+    # A test that expects a failure uses `sparring.Run` directly and reads the report.
     run = sparring.Run(timeout="10s")
     run.scenario(VENUE)
     with run:
@@ -60,6 +62,7 @@ def test_the_report_says_what_was_wrong() -> None:
 
 
 def test_async_clients_work_too() -> None:
+    # Without the fixture: `async with` waits for the run and does not block the event loop.
     async def main() -> sparring.Report:
         run = sparring.Run(timeout="10s")
         run.scenario(VENUE)
