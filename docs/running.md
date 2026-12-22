@@ -32,7 +32,7 @@ cancels (127.0.0.1:54012)
 | Flag | Default | Meaning |
 |---|---|---|
 | `--port NAME=PORT` | a free port | A fixed port for one scenario. You can use it more than once |
-| `--host IP` | `127.0.0.1` | The local address for all scenarios. It must be an IP address, not a host name |
+| `--host IP` | `127.0.0.1` | The local address for all scenarios. It must be an IP address, not a host name. Without the flag, sparring reads the environment variable `SPARRING_HOST` |
 | `--timeout DURATION` | `60s` | The run timeout, for example `30s` or `2m` |
 | `--report FILE` | none | Writes a JUnit report |
 | `-v`, `-vv` | | `-v` logs each action and the FIX session traffic. `-vv` also logs each byte |
@@ -45,7 +45,47 @@ cancels (127.0.0.1:54012)
 
 When you press Ctrl-C, sparring stops the run. It still prints the report and writes the `--report` file.
 
-To install the CLI, use `cargo install sparring`. To run it from a checkout, use `cargo run -p sparring -- run …`.
+To install the CLI, use one of these ways:
+
+- **A binary.** Each [GitHub release](https://github.com/cauabernardino/sparring/releases) has one archive for each platform: Linux and macOS, x86_64 and aarch64. The Linux binaries are static, so they also run on Alpine. `cargo binstall sparring` downloads the correct one.
+- **From source.** Use `cargo install sparring`.
+- **Docker.** See the next section.
+
+To run it from a checkout, use `cargo run -p sparring -- run …`.
+
+## Docker
+
+The image `ghcr.io/cauabernardino/sparring` contains the CLI, for `linux/amd64` and `linux/arm64`:
+
+```console
+$ docker run --rm -p 6020:6020 -v "$PWD:/work" ghcr.io/cauabernardino/sparring \
+    run scenarios/orders.yaml --port orders=6020 --report junit.xml
+```
+
+- The working directory in the container is `/work`. Mount the folder with your scenarios there. The report also goes there.
+- Give `--port` for each scenario, and publish the same port with `-p`. A client on the host cannot reach a free port.
+- The image sets `SPARRING_HOST=0.0.0.0`, because a published port does not reach `127.0.0.1` in the container.
+- The exit code of the container is the exit code of sparring.
+- The container runs as root. On Linux, add `--user "$(id -u):$(id -g)"` to own the report file.
+
+To run the client in the same script, start the container in the background. Then wait for a `listening on` line before you start the client. sparring prints these lines when all the ports are open.
+
+```bash
+set -e
+docker run -d --name sparring -p 6020:6020 -v "$PWD:/work" ghcr.io/cauabernardino/sparring \
+    run scenarios/orders.yaml --port orders=6020 --report junit.xml
+trap 'docker logs sparring; docker rm -f sparring' EXIT
+for _ in $(seq 100); do
+    docker logs sparring | grep "listening on" && break
+    sleep 0.1
+done
+./gateway --venue 127.0.0.1:6020     # the client under test
+exit "$(docker wait sparring)"       # waits for the run to end
+```
+
+Do not connect to the port to see if it is open. sparring counts each connection as a client.
+
+GitHub Actions `services:` cannot run a scenario: a service container starts before the checkout, so it has no scenario files. Use a step with `docker run -d`.
 
 ## Python
 

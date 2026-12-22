@@ -37,6 +37,11 @@ jobs:
       - name: Lint, test, build and import the Python package
         run: make check
 
+  # What release.yml ships, minus the publishing.
+  build:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/build.yml
+
   python:
     name: python (${{ matrix.python }})
     strategy:

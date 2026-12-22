@@ -38,7 +38,7 @@ struct RunArgs {
     ports: Vec<(String, u16)>,
 
     /// Local IP address every scenario listens on
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(long, env = "SPARRING_HOST", default_value = "127.0.0.1")]
     host: IpAddr,
 
     /// How long the run may take, e.g. 30s or 2m

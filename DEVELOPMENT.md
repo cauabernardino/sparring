@@ -23,6 +23,7 @@ docs/                user documentation
 docs/adr/            architecture decisions
 GLOSSARY.md          the words used in code, scenarios and reports
 AGENTS.md            coding rules (CLAUDE.md points here)
+Dockerfile           the image with the CLI; it copies a release binary and compiles nothing
 local/               personal plans and specs; gitignored, never committed
 ```
 
@@ -142,11 +143,16 @@ The rules in [`AGENTS.md`](AGENTS.md) apply to all contributors. In summary:
 When you push a tag `vX.Y.Z`, `.github/workflows/release.yml` publishes all packages at that version:
 
 1. It checks that the tag agrees with the workspace version in `Cargo.toml`.
-2. It builds abi3 wheels (Linux and macOS, x86_64 and aarch64) and the sdist.
-3. When all builds pass, it uploads them to PyPI. Then it publishes `sparring-core` and `sparring` to crates.io, in that order. It skips versions that are already on a registry, so you can run a failed workflow again.
-4. It creates the GitHub release with generated notes.
+2. It builds abi3 wheels (Linux and macOS, x86_64 and aarch64) and the sdist. `.github/workflows/build.yml` builds the CLI binaries for the same platforms, and tests the Docker image.
+3. When all builds pass, it uploads the wheels and the sdist to PyPI. Then it publishes `sparring-core` and `sparring` to crates.io, in that order. It skips versions that are already on a registry, so you can run a failed workflow again.
+4. It pushes the Docker image to GHCR with the tags `X.Y.Z` and `latest`.
+5. It creates the GitHub release with generated notes, the binaries and their checksums.
 
-The two registries use trusted publishing (OIDC). There are no tokens in the repository secrets. The Linux wheels are manylinux only. Alpine (musl) users build from the sdist, which needs Rust.
+The image and the binaries have [attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations). To check a file, use `gh attestation verify FILE --repo cauabernardino/sparring`. For the image, use `oci://ghcr.io/cauabernardino/sparring:X.Y.Z` as `FILE`.
+
+CI also runs `build.yml` on each push to `main`. To run it on a branch, start the CI workflow manually: `gh workflow run ci.yml --ref BRANCH`.
+
+PyPI and crates.io use trusted publishing (OIDC). There are no tokens in the repository secrets. The Linux wheels are manylinux only. Alpine (musl) users build from the sdist, which needs Rust.
 
 ### One-time setup, before the first release
 
@@ -158,6 +164,8 @@ Do these steps in order. If you push a tag before step 4, the crates.io job fail
 4. **crates.io**: on each crate's settings page, add the trusted publisher: repository `cauabernardino/sparring`, workflow `release.yml`, environment `crates-io`.
 
 Then add the tag as the next section shows. The workflow skips the crates that you published manually.
+
+The first release with a Docker image creates the GHCR package `sparring` as private. After that release, make the package public (Package settings → Change visibility).
 
 ### Cutting a release
 

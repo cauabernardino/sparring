@@ -5,9 +5,10 @@
 #   examples/run_example raw
 #   examples/run_example multi -n 4 --wrong 2
 #
-# Needs cargo and Python 3.12+. PORT sets the port (default 6020), PYTHON the
-# interpreter (default python3). Exits non-zero when sparring or the client
-# failed, with sparring's exit code when it has one.
+# Needs Python 3.12+, and cargo unless SPARRING gives a binary to use. PORT sets
+# the port (default 6020), PYTHON the interpreter (default python3). Exits
+# non-zero when sparring or the client failed, with sparring's exit code when
+# it has one.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -29,24 +30,27 @@ name="$1"
 shift
 [ -f "$here/$name/scenario.yaml" ] && [ -f "$here/$name/client.py" ] || usage
 
-cargo build -q -p sparring --manifest-path "$root/Cargo.toml"
+if [ -z "${SPARRING:-}" ]; then
+    cargo build -q -p sparring --manifest-path "$root/Cargo.toml"
+    SPARRING="$root/target/debug/sparring"
+fi
 
 log="$(mktemp)"
-sparring=""
+sparring_pid=""
 cleanup() {
-    [ -n "$sparring" ] && kill "$sparring" 2>/dev/null || true
+    [ -n "$sparring_pid" ] && kill "$sparring_pid" 2>/dev/null || true
     rm -f "$log"
 }
 trap cleanup EXIT
 
-"$root/target/debug/sparring" run "$here/$name/scenario.yaml" \
+"$SPARRING" run "$here/$name/scenario.yaml" \
     --port "$name=$port" --timeout 30s -v >"$log" 2>&1 &
-sparring=$!
+sparring_pid=$!
 
 # Wait for the listener without connecting to it: a probe would count as
 # one of the scenario's clients.
 until grep -q "listening on" "$log"; do
-    if ! kill -0 "$sparring" 2>/dev/null; then
+    if ! kill -0 "$sparring_pid" 2>/dev/null; then
         cat "$log"
         exit 2
     fi
@@ -60,11 +64,11 @@ client=0
 # A client that failed may never finish the scenario: stop the run rather
 # than wait for its timeout. sparring still prints its report.
 if [ "$client" -ne 0 ]; then
-    kill -TERM "$sparring" 2>/dev/null || true
+    kill -TERM "$sparring_pid" 2>/dev/null || true
 fi
 status=0
-wait "$sparring" || status=$?
-sparring=""
+wait "$sparring_pid" || status=$?
+sparring_pid=""
 echo "--- sparring"
 cat "$log"
 # Non-zero when either side failed; sparring's code wins.

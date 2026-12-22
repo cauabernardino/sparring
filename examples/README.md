@@ -18,7 +18,7 @@ $ examples/run_example multi -n 4 --wrong 2      # extra arguments go to the cli
 2. It runs the client. If the client fails, it stops sparring immediately.
 3. It prints the output of sparring, with the session traffic.
 
-It exits with a non-zero code when sparring or the client failed. Without an argument, it lists the examples. `PORT` sets the port (default 6020).
+It exits with a non-zero code when sparring or the client failed. Without an argument, it lists the examples. `PORT` sets the port (default 6020). `SPARRING` gives a binary to use, and then `run_example` does not build sparring.
 
 To run an example manually, use two terminals:
 
