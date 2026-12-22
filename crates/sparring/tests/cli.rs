@@ -34,7 +34,9 @@ impl Drop for TempDir {
 }
 
 fn sparring() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_sparring"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sparring"));
+    command.env_remove("SPARRING_HOST");
+    command
 }
 
 /// Starts `sparring run` and waits for its "listening on" line.
@@ -139,6 +141,32 @@ fn fixed_ports_and_host() {
     assert_eq!(addr, format!("127.0.0.1:{port}"));
     // Nobody connects: the run times out and fails.
     assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn host_comes_from_the_environment_unless_the_flag_is_given() {
+    let dir = TempDir::new("host");
+    let scenario = dir.file("ping.yaml", PING);
+    let output_of = |args: &[&str]| {
+        let output = sparring()
+            .env("SPARRING_HOST", "0.0.0.0")
+            .args(["run", path(&scenario), "--timeout", "100ms"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let from_env = output_of(&[]);
+    assert!(
+        from_env.starts_with("ping listening on 0.0.0.0:"),
+        "{from_env}"
+    );
+    let from_flag = output_of(&["--host", "127.0.0.1"]);
+    assert!(
+        from_flag.starts_with("ping listening on 127.0.0.1:"),
+        "{from_flag}"
+    );
 }
 
 #[test]
